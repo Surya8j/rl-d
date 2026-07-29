@@ -64,6 +64,75 @@ def test_body_deviates_noisy_page():
     assert body_deviates(2600, 1000, 250) is True     # 6.4 stdev, beyond k=3
 
 
+def test_body_deviates_floor_absorbs_tiny_jitter():
+    # Near-uniform baseline: mean 10000, stdev 0.4 -> k*stdev ~= 1.2 bytes.
+    # A 2-byte change must NOT flag (it clears k*stdev but not the 5%/100B floor).
+    assert body_deviates(10002, 10000, 0.4) is False
+    # A change that clears both k*stdev and the floor still flags.
+    assert body_deviates(11000, 10000, 0.4) is True
+
+
+def test_normalise_url_raises_on_invalid():
+    import pytest
+    with pytest.raises(ValueError):
+        normalise_url("http://")
+    with pytest.raises(ValueError):
+        normalise_url("")
+
+
+def test_baseline_status_and_exit_codes():
+    from ratelimit_detect import EXIT_CODE_BY_SIGNAL
+    # block_status_shift must not collide with the CLI/usage exit code 2.
+    assert EXIT_CODE_BY_SIGNAL["block_status_shift"] != 2
+    assert EXIT_CODE_BY_SIGNAL["block_status_shift"] == 7
+
+
+def test_config_data_and_max_requests_roundtrip():
+    cfg = Config(url="https://x", data="a=1", max_requests=42, verify=False)
+    assert cfg.data == "a=1"
+    assert cfg.max_requests == 42
+    assert cfg.verify is False
+
+
+def _drive(statuses):
+    """Feed a status sequence through record_baseline + evaluate in request order."""
+    from ratelimit_detect import RateLimitDetector, RequestResult
+    det = RateLimitDetector(Config(url="https://x"), quiet=True)
+    verdicts = []
+    for i, st in enumerate(statuses, 1):
+        r = RequestResult(request_num=i, status=st, body_size=1000, response_time=0.1)
+        det.results.append(r)
+        det._record_baseline(r)
+        verdicts.append(det._evaluate(r))
+    return det, verdicts
+
+
+def test_baseline_anchors_on_non_200_success():
+    # An API whose clean response is 201 must still establish a baseline (A4).
+    det, _ = _drive([201] * 6)
+    assert det.baseline_status == 201
+    assert len(det.baseline_body_sizes) == 5
+
+
+def test_ip_reputation_persistent_block():
+    det, v = _drive([403, 403, 403])
+    assert v[2][2] == "ip_reputation"
+    assert det.ip_reputation_issue is True
+
+
+def test_ip_reputation_not_triggered_by_fast_limit():
+    # 200,200 then a block at #3 is a fast limit / shift, NOT a pre-existing ban.
+    det, v = _drive([200, 200, 403])
+    assert v[2][2] != "ip_reputation"
+    assert det.ip_reputation_issue is False
+
+
+def test_ip_reputation_flag_does_not_linger_after_recovery():
+    # Blocked at #1 but recovers — the flag must not be left set.
+    det, _ = _drive([403, 200, 200])
+    assert det.ip_reputation_issue is False
+
+
 def test_parse_retry_after_seconds():
     assert parse_retry_after({"Retry-After": "30"}) == 30.0
     assert parse_retry_after({"retry-after": "5"}) == 5.0

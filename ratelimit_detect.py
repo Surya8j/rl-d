@@ -50,6 +50,10 @@ AMBIGUOUS_503_CORROBORATION = 2  # consecutive/total 503s required before treati
 RATE_LIMIT_STATUS_CODES = TRUE_RATE_LIMIT_STATUS_CODES | AMBIGUOUS_STATUS_CODES
 BLOCK_STATUS_CODES = {401, 403, 406, 418, 444}
 BROWSER_IMPERSONATIONS = ["chrome124", "chrome120", "safari17_0"]
+# Upper bound on the response body we retain in memory. WAF/challenge pages and
+# API JSON are far smaller than this; the cap only bites on large file/dataset
+# responses, where it prevents an OOM under high concurrency.
+MAX_BODY_BYTES = 262144  # 256 KB
 
 # Baseline is now a distribution (mean + stdev) over the first N clean 200s,
 # not a single sample — a single page load can be an outlier (ads, CSRF
@@ -57,11 +61,20 @@ BROWSER_IMPERSONATIONS = ["chrome124", "chrome120", "safari17_0"]
 BASELINE_SAMPLE_SIZE = 5
 BASELINE_STDEV_K = 3.0
 BASELINE_NOISY_RELATIVE_STDEV = 0.3
+# Floors so a very tight baseline (tiny stdev) doesn't flag microscopic jitter as
+# a shift — a deviation must clear both k*stdev AND these floors to count.
+BASELINE_ABS_FLOOR_BYTES = 100.0
+BASELINE_REL_FLOOR = 0.05          # 5% of the baseline mean
+BASELINE_ABS_FLOOR_SECONDS = 0.05  # 50ms latency floor
+BASELINE_REL_FLOOR_LATENCY = 0.25  # 25% of the baseline mean latency
 
 CLOUDFLARE_SIGNATURES = [
     "managed challenge", "cf-chl-bypass", "challenge-platform", "just a moment",
     "checking your browser", "cf-browser-verification", "attention required",
-    "ray id", "_cf_chl_opt", "turnstile",
+    "_cf_chl_opt", "turnstile", "error 1015",  # 1015 = CF "you are being rate limited"
+    # NOTE: bare "ray id" was removed — it rides along on Cloudflare's own error/
+    # footer copy and some sites print it on normal 200s, so it risked false
+    # positives; the challenge-specific strings above already flag real block pages.
 ]
 
 WAF_SIGNATURES = [
@@ -106,11 +119,13 @@ EXIT_CODE_BY_SIGNAL = {
     "rate_limit_header": 1,
     "throttling_trend": 1,
     "connection_drop": 1,
-    "block_status_shift": 2,
     "waf_challenge": 3,
     "silent_block": 4,
     "ip_reputation": 5,
     "unreachable": 6,
+    # 2 is reserved for CLI usage errors (argparse) and invalid-URL, so CI can
+    # tell a bad invocation apart from a genuine block-status-shift finding.
+    "block_status_shift": 7,
 }
 
 DELAY_MODES = {"burst": 0.0, "steady": 0.2, "slow": 0.5}
@@ -210,11 +225,17 @@ def body_deviates(current: int, baseline_mean: float | None, baseline_stdev: flo
     """
     if baseline_mean is None:
         return False
+    diff = abs(current - baseline_mean)
     if baseline_stdev > 0:
-        return abs(current - baseline_mean) > k * baseline_stdev
+        # A near-uniform baseline (e.g. five 10,000-byte 200s) produces a tiny
+        # non-zero stdev, so k*stdev can be < 2 bytes and a harmless dynamic
+        # token trips the check. Require the shift to also clear an absolute /
+        # relative floor (5% of the mean or 100 bytes) to absorb that jitter.
+        floor = max(BASELINE_ABS_FLOOR_BYTES, BASELINE_REL_FLOOR * baseline_mean)
+        return diff > k * baseline_stdev and diff > floor
     if baseline_mean == 0:
         return current > 500
-    return abs(current - baseline_mean) / max(baseline_mean, 1) > 0.5
+    return diff / max(baseline_mean, 1) > 0.5
 
 
 def parse_retry_after(headers: dict) -> float | None:
@@ -328,17 +349,39 @@ class RateLimitDetector:
                 headers=self.config.build_headers(),
                 timeout=self.config.timeout,
                 allow_redirects=True,
+                stream=True,
             )
             if self.config.data is not None and self.config.method in ("POST", "PUT", "PATCH"):
                 kwargs["data"] = self.config.data
             resp = await session.request(self.config.method, self.config.url, **kwargs)
+            result.status = resp.status_code
+            resp_headers = dict(resp.headers) if resp.headers else {}
+
+            # Stream the body with a hard memory cap. Previously the whole payload
+            # was materialised via resp.text; a large file under high concurrency
+            # could OOM the process. We only need a prefix for WAF signature
+            # matching — the true size comes from Content-Length when advertised,
+            # otherwise from a running byte count (the stream is still drained so
+            # latency and size stay accurate; only retained memory is bounded).
+            collected = bytearray()
+            streamed = 0
+            try:
+                async for chunk in resp.aiter_content():
+                    streamed += len(chunk)
+                    if len(collected) < MAX_BODY_BYTES:
+                        collected.extend(chunk[:MAX_BODY_BYTES - len(collected)])
+            finally:
+                await resp.aclose()
             elapsed = time.monotonic() - start
 
-            body = resp.text or ""
-            resp_headers = dict(resp.headers) if resp.headers else {}
-            result.status = resp.status_code
+            body = collected.decode("utf-8", errors="replace")
             result.response_time = elapsed
-            result.body_size = len(body.encode("utf-8", errors="replace"))
+            content_length = None
+            for hk, hv in resp_headers.items():
+                if hk.lower() == "content-length":
+                    content_length = to_int(str(hv), -1)
+                    break
+            result.body_size = content_length if content_length is not None and content_length >= 0 else streamed
             self.ever_connected = True
             self.status_code_counts[resp.status_code] = self.status_code_counts.get(resp.status_code, 0) + 1
 
@@ -355,31 +398,12 @@ class RateLimitDetector:
                 if val:
                     self.backends_seen.add(f"{key}: {val}")
 
-            if resp.status_code == 200 and len(self.baseline_body_sizes) < BASELINE_SAMPLE_SIZE:
-                if self.baseline_status is None:
-                    self.baseline_status = resp.status_code
-                self.baseline_body_sizes.append(result.body_size)
-                self.baseline_time_samples.append(elapsed)
-                if len(self.baseline_body_sizes) >= 2:
-                    self.baseline_body_mean = statistics.mean(self.baseline_body_sizes)
-                    self.baseline_body_stdev = statistics.stdev(self.baseline_body_sizes)
-                    self.baseline_time_mean = statistics.mean(self.baseline_time_samples)
-                    self.baseline_time_stdev = statistics.stdev(self.baseline_time_samples)
-                else:
-                    self.baseline_body_mean = float(result.body_size)
-                    self.baseline_time_mean = elapsed
-                if (len(self.baseline_body_sizes) == BASELINE_SAMPLE_SIZE
-                        and self.baseline_body_mean):
-                    rel_stdev = self.baseline_body_stdev / self.baseline_body_mean
-                    self.baseline_noisy = rel_stdev > BASELINE_NOISY_RELATIVE_STDEV
-
-            # Only judge shifts once the baseline distribution is fully sampled —
-            # comparing against a still-growing baseline would be comparing noise to noise.
-            if len(self.baseline_body_sizes) >= BASELINE_SAMPLE_SIZE:
-                result.body_size_shifted = body_deviates(
-                    result.body_size, self.baseline_body_mean, self.baseline_body_stdev)
-                if result.body_size_shifted:
-                    self.body_size_shifts += 1
+            # NOTE: baseline sampling and body-shift judgement are intentionally
+            # NOT done here. Under --concurrency > 1, send_request coroutines
+            # complete in non-deterministic order, so folding the baseline in at
+            # completion time would let a late request (#15) that finished first
+            # define the baseline. That work now happens in _record_baseline(),
+            # called from the driver loops in strict request-number order.
 
             if result.status in TRUE_RATE_LIMIT_STATUS_CODES or result.status in AMBIGUOUS_STATUS_CODES:
                 retry_after = parse_retry_after(resp_headers)
@@ -419,16 +443,75 @@ class RateLimitDetector:
             line += f"  {C.YELLOW}⚠ {warning}{C.RESET}"
         eprint(line)
 
+    # ── baseline sampling (order-sensitive — driven in request order) ──
+    def _record_baseline(self, r: RequestResult):
+        """Fold a result into the baseline distribution and flag a body-size shift.
+
+        Called from the driver loops in strict request-number order (NOT inside
+        send_request), so a concurrent wave's completion order can't scramble
+        which samples form the baseline.
+
+        The baseline is anchored to the first *successful* response of any status
+        (< 400), not hard-coded to 200 — an API whose clean response is 201/204/
+        etc. still gets body/latency/status-shift detection.
+        """
+        if r.error is not None:
+            return
+        if r.status < 400 and self.baseline_status is None:
+            self.baseline_status = r.status
+        if r.status == self.baseline_status and len(self.baseline_body_sizes) < BASELINE_SAMPLE_SIZE:
+            self.baseline_body_sizes.append(r.body_size)
+            self.baseline_time_samples.append(r.response_time)
+            if len(self.baseline_body_sizes) >= 2:
+                self.baseline_body_mean = statistics.mean(self.baseline_body_sizes)
+                self.baseline_body_stdev = statistics.stdev(self.baseline_body_sizes)
+                self.baseline_time_mean = statistics.mean(self.baseline_time_samples)
+                self.baseline_time_stdev = statistics.stdev(self.baseline_time_samples)
+            else:
+                self.baseline_body_mean = float(r.body_size)
+                self.baseline_time_mean = r.response_time
+            if len(self.baseline_body_sizes) == BASELINE_SAMPLE_SIZE and self.baseline_body_mean:
+                rel_stdev = self.baseline_body_stdev / self.baseline_body_mean
+                self.baseline_noisy = rel_stdev > BASELINE_NOISY_RELATIVE_STDEV
+
+        # Only judge shifts once the baseline distribution is fully sampled —
+        # comparing against a still-growing baseline would be comparing noise to noise.
+        if len(self.baseline_body_sizes) >= BASELINE_SAMPLE_SIZE:
+            r.body_size_shifted = body_deviates(
+                r.body_size, self.baseline_body_mean, self.baseline_body_stdev)
+            if r.body_size_shifted:
+                self.body_size_shifts += 1
+
     # ── per-result evaluation (order-tolerant) ──
     def _evaluate(self, r: RequestResult) -> tuple[bool, str, str | None]:
         n = r.request_num
         if n <= 3 and (r.status in BLOCK_STATUS_CODES or r.waf_detected):
-            self.ip_reputation_issue = True
-            self._progress(r, "early block/challenge — possible IP reputation issue")
-            if n == 3:
-                return (True, "IP reputation / pre-existing block detected (blocked on first requests)",
-                        "ip_reputation")
-            return False, "", None
+            # A pre-existing block (bad IP reputation, geo-block, or an endpoint
+            # that simply requires auth) means we were blocked from the very first
+            # request. If a clean response came earlier, this is a *shift* (a fast
+            # rate limit or status change), NOT a pre-existing condition — fall
+            # through and let the shift/limit branches classify it correctly.
+            prior_clean = any(
+                rr.request_num < n and rr.error is None and 200 <= rr.status < 400
+                for rr in self.results
+            )
+            if not prior_clean:
+                self._progress(r, "early block/challenge — possible pre-existing block / auth / IP reputation")
+                early_blocks = sum(
+                    1 for rr in self.results
+                    if rr.request_num <= 3 and (rr.status in BLOCK_STATUS_CODES or rr.waf_detected)
+                )
+                # Confirm only once the block has persisted across all of the first
+                # three requests with no clean response in between; set the flag at
+                # that point (not on request #1) so it can't linger after a recovery.
+                if n == 3 and early_blocks == 3:
+                    self.ip_reputation_issue = True
+                    return (True,
+                            "Blocked/challenged on the first requests with no clean response in "
+                            "between — pre-existing block (IP reputation, geo-block, or authentication "
+                            "required), not a rate limit",
+                            "ip_reputation")
+                return False, "", None
 
         if r.status in TRUE_RATE_LIMIT_STATUS_CODES:
             self._progress(r, "RATE LIMIT STATUS CODE")
@@ -526,8 +609,13 @@ class RateLimitDetector:
     def _latency_deviates(self, response_time: float) -> bool:
         if self.baseline_time_mean is None:
             return False
+        diff = abs(response_time - self.baseline_time_mean)
         if self.baseline_time_stdev > 0:
-            return abs(response_time - self.baseline_time_mean) > BASELINE_STDEV_K * self.baseline_time_stdev
+            # Same floor rationale as body_deviates: a very consistent latency
+            # baseline gives a tiny stdev, so a 1ms fluctuation would otherwise
+            # read as a deviation. Require 50ms / 25%-of-mean as well.
+            floor = max(BASELINE_ABS_FLOOR_SECONDS, BASELINE_REL_FLOOR_LATENCY * self.baseline_time_mean)
+            return diff > BASELINE_STDEV_K * self.baseline_time_stdev and diff > floor
         return response_time > self.baseline_time_mean * 2
 
     def _corroborating_signal_count(self) -> int:
@@ -588,11 +676,20 @@ class RateLimitDetector:
         pts = [(r.request_num, r.response_time) for r in self.results if r.error is None]
         if len(pts) < 20:
             return False, ""
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
+        # Drop the most extreme 5% of latencies (either tail) before regressing,
+        # and use medians for the early/late bins, so a single network-jitter
+        # spike can't manufacture a false "progressive throttling" trend.
+        sorted_ys = sorted(p[1] for p in pts)
+        k_trim = max(1, len(sorted_ys) // 20)
+        lo, hi = sorted_ys[k_trim], sorted_ys[-k_trim - 1]
+        trimmed = [(x, y) for (x, y) in pts if lo <= y <= hi]
+        if len(trimmed) < 20:
+            trimmed = pts  # too few survive the trim — fall back to the full set
+        xs = [p[0] for p in trimmed]
+        ys = [p[1] for p in trimmed]
         slope = linreg_slope(xs, ys)
-        early = statistics.mean(ys[:10])
-        late = statistics.mean(ys[-10:])
+        early = statistics.median(ys[:10])
+        late = statistics.median(ys[-10:])
 
         # Express slope/deviation relative to the measured baseline instead of
         # absolute seconds — a sub-100ms API throttling 50ms -> 200ms never clears
@@ -633,6 +730,7 @@ class RateLimitDetector:
             for req_num in range(1, cfg.max_requests + 1):
                 r = await one(req_num)
                 self.results.append(r)
+                self._record_baseline(r)
                 detected, reason, signal_type = self._evaluate(r)
                 if detected:
                     self._mark_detected(reason, req_num, signal_type)
@@ -657,6 +755,7 @@ class RateLimitDetector:
                 batch.sort(key=lambda r: r.request_num)
                 for r in batch:
                     self.results.append(r)
+                    self._record_baseline(r)
                     detected, reason, signal_type = self._evaluate(r)
                     if detected and not self.rate_limit_detected:
                         self._mark_detected(reason, r.request_num, signal_type)
@@ -690,20 +789,28 @@ class RateLimitDetector:
         ok_before_limit = 0
         limited_at: int | None = None
 
-        for req_num in range(1, cfg.max_requests + 1):
-            r = await self.send_request(session, req_num)
+        def process(r: RequestResult) -> bool:
+            """Fold one result in; return True once the first limit signal is seen."""
+            nonlocal ok_before_limit, limited_at
             self.results.append(r)
+            self._record_baseline(r)
             detected, reason, signal_type = self._evaluate(r)
 
+            # _evaluate is the primary verdict — it covers header-based limits
+            # (remaining=0), silent blocks, WAF challenges, status shifts and
+            # connection drops that the coarse status-only check below misses.
+            # is_limit_signal is kept only as a backstop for a block/limit that
+            # was present from the very first request, which _evaluate's ">3 /
+            # shift" guards deliberately skip.
             is_limit_signal = (
                 r.status in TRUE_RATE_LIMIT_STATUS_CODES
                 or (r.status in AMBIGUOUS_STATUS_CODES
                     and self.ambiguous_503_count >= AMBIGUOUS_503_CORROBORATION)
-                or (r.status in BLOCK_STATUS_CODES and req_num > 3)
-                or (r.waf_detected and req_num > 3)
+                or (r.status in BLOCK_STATUS_CODES and r.request_num > 3)
+                or (r.waf_detected and r.request_num > 3)
             )
-            if is_limit_signal and limited_at is None:
-                limited_at = req_num
+            if (detected or is_limit_signal) and limited_at is None:
+                limited_at = r.request_num
                 if signal_type is None:
                     # is_limit_signal's own criteria can fire even when _evaluate's
                     # narrower branch didn't (e.g. a block status that never "shifted"
@@ -718,18 +825,43 @@ class RateLimitDetector:
                     elif r.waf_detected:
                         signal_type = "waf_challenge"
                 self._mark_detected(
-                    self._with_retry_after(reason or f"first limit signal at request #{req_num}"),
-                    req_num,
+                    self._with_retry_after(reason or f"first limit signal at request #{r.request_num}"),
+                    r.request_num,
                     signal_type,
                 )
                 self.threshold_estimate = ok_before_limit
                 # Never keep hammering after a limit signal: report what we measured
                 # and stop cleanly rather than sleeping-and-retrying against a target
                 # that may already be tracking us as abusive.
-                break
-            if r.error is None and 200 <= r.status < 400:
+                return True
+            # Count as "allowance used" only genuine clean responses: matching the
+            # established baseline status and carrying no WAF/challenge signal. A
+            # redirect that was followed to a login/challenge page, or a WAF
+            # interstitial, must not inflate the measured allowance.
+            if (r.error is None and 200 <= r.status < 400 and not r.waf_detected
+                    and (self.baseline_status is None or r.status == self.baseline_status)):
                 ok_before_limit += 1
+            return False
 
+        # Concurrency > 1 sends waves (a limit that only trips under parallel load
+        # is invisible to a purely sequential probe). Results are folded in sorted
+        # by request_num so the measured allowance is deterministic. With the
+        # default concurrency of 1 this is exactly one request per wave, i.e. the
+        # original steady sequential stream.
+        counter = 0
+        stop = False
+        while counter < cfg.max_requests and not stop:
+            wave = min(max(cfg.concurrency, 1), cfg.max_requests - counter)
+            nums = list(range(counter + 1, counter + wave + 1))
+            counter += wave
+            batch = await asyncio.gather(*(self.send_request(session, n) for n in nums))
+            batch.sort(key=lambda r: r.request_num)
+            for r in batch:
+                if process(r):
+                    stop = True
+                    break
+            if stop:
+                break
             elapsed = time.monotonic() - window_start
             if elapsed >= cfg.window:
                 break
@@ -764,14 +896,31 @@ class RateLimitDetector:
             eprint(f"  {C.DIM}{'#':>5}  {'status':>8}  {'time':>10}  {'size':>10}  notes{C.RESET}")
             eprint(f"{'─' * 64}")
 
-        impersonation = BROWSER_IMPERSONATIONS[0]
-        session_kwargs = dict(impersonate=impersonation)
+        base_kwargs = {}
         if cfg.proxy:
-            session_kwargs["proxies"] = {"http": cfg.proxy, "https": cfg.proxy}
+            base_kwargs["proxies"] = {"http": cfg.proxy, "https": cfg.proxy}
         if not cfg.verify:
-            session_kwargs["verify"] = False
+            base_kwargs["verify"] = False
 
-        async with AsyncSession(**session_kwargs) as session:
+        # Try each impersonation profile in turn, then fall back to no
+        # impersonation — a curl_cffi build that doesn't know a given profile
+        # string raises on session creation, and hardcoding a single profile
+        # left the rest of BROWSER_IMPERSONATIONS as dead code with no fallback.
+        session = None
+        for imp in BROWSER_IMPERSONATIONS:
+            try:
+                session = AsyncSession(impersonate=imp, **base_kwargs)
+                break
+            except Exception as e:  # noqa: BLE001 - unknown profile / build mismatch
+                if not self.quiet:
+                    eprint(f"  {C.DIM}impersonation '{imp}' unavailable ({e}); trying next{C.RESET}")
+        if session is None:
+            if not self.quiet:
+                eprint(f"  {C.YELLOW}⚠ No browser impersonation profile available — "
+                       f"continuing without one.{C.RESET}")
+            session = AsyncSession(**base_kwargs)
+
+        async with session:
             if cfg.mode == "discover":
                 await self.run_discover(session)
             else:
@@ -943,21 +1092,35 @@ def gather_inputs_interactive() -> Config:
     eprint(f"  {C.BOLD}Interactive setup{C.RESET} {C.DIM}— press Enter to accept defaults{C.RESET}")
     eprint(f"{C.DIM}{'─' * 60}{C.RESET}")
 
-    url = normalise_url(prompt_input("Target URL", required=True))
+    while True:
+        try:
+            url = normalise_url(prompt_input("Target URL", required=True))
+            break
+        except ValueError as e:
+            eprint(f"  {C.RED}✖{C.RESET} {e} — try again.")
     target_type = prompt_input("Target type? (api / webpage)", default="webpage").lower()
     if target_type not in ("api", "webpage"):
         target_type = "webpage"
-    method = prompt_input("HTTP method? (GET / POST / HEAD)", default="GET").upper()
+    method = prompt_input("HTTP method? (GET / POST / HEAD / PUT / PATCH)", default="GET").upper()
     if method not in ("GET", "POST", "HEAD", "PUT", "PATCH"):
         method = "GET"
 
+    # One header per prompt (blank to finish) — a single comma-separated line
+    # corrupted values that legitimately contain commas (Accept, User-Agent, ...).
     headers = {}
-    headers_raw = prompt_input("Custom headers? (Key: Value, comma-separated)")
-    if headers_raw:
-        for part in headers_raw.split(","):
-            if ":" in part:
-                k, v = part.split(":", 1)
-                headers[k.strip()] = v.strip()
+    while True:
+        h = prompt_input("Add a custom header? (Key: Value, blank to finish)")
+        if not h:
+            break
+        if ":" in h:
+            k, v = h.split(":", 1)
+            headers[k.strip()] = v.strip()
+        else:
+            eprint(f"  {C.RED}✖{C.RESET} Expected 'Key: Value'.")
+
+    data = None
+    if method in ("POST", "PUT", "PATCH"):
+        data = prompt_input("Request body / data? (blank for none)") or None
 
     cookies = prompt_input("Cookie string?")
     delay = prompt_input("Delay mode? (burst / steady / slow)", default="burst").lower()
@@ -967,7 +1130,11 @@ def gather_inputs_interactive() -> Config:
     mode = prompt_input("Mode? (scan / discover)", default="scan").lower()
     if mode not in ("scan", "discover"):
         mode = "scan"
+    max_requests = to_int(prompt_input("Max requests?", default=str(DEFAULT_MAX_REQUESTS)),
+                          DEFAULT_MAX_REQUESTS)
     timeout = to_int(prompt_input("Request timeout (seconds)?", default="10"), 10)
+    insecure = prompt_input("Skip TLS certificate verification? (y/N)", default="n").lower()
+    verify = insecure not in ("y", "yes")
     max_duration_raw = prompt_input("Max duration cap in seconds? (blank = no cap, "
                                      "protects your own IP on long scans)")
     max_duration = to_float(max_duration_raw, None)
@@ -975,19 +1142,24 @@ def gather_inputs_interactive() -> Config:
     eprint(f"\n{C.GREEN}✔{C.RESET} Configuration complete. Starting...\n")
     return Config(
         url=url, target_type=target_type, method=method, custom_headers=headers,
-        cookies=cookies, delay_mode=delay, delay_seconds=DELAY_MODES[delay],
-        timeout=timeout, concurrency=max(1, conc), mode=mode,
-        max_duration=max_duration,
+        cookies=cookies, data=data, delay_mode=delay, delay_seconds=DELAY_MODES[delay],
+        timeout=timeout, max_requests=max(1, max_requests), concurrency=max(1, conc),
+        mode=mode, verify=verify, max_duration=max_duration,
     )
 
 
 # ─── helpers ──
 def normalise_url(url: str) -> str:
+    """Return a normalised URL, or raise ValueError if it can't be parsed.
+
+    Raises rather than exiting so callers decide how to handle it — the CLI turns
+    it into a usage error, the interactive wizard re-prompts instead of crashing.
+    """
+    url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
     if not urlparse(url).netloc:
-        eprint(f"  {C.RED}✖{C.RESET} Invalid URL: {url}")
-        sys.exit(2)
+        raise ValueError(f"Invalid URL: {url}")
     return url
 
 
@@ -1131,6 +1303,11 @@ def main(argv: list[str] | None = None):
                                              1 if detector.rate_limit_detected else 0)
         sys.exit(exit_code)
 
+    except ValueError as e:
+        # e.g. an unparseable --url from config_from_args. Exit code 2 = usage
+        # error, consistent with argparse, and distinct from finding exit codes.
+        eprint(f"  {C.RED}✖{C.RESET} {e}")
+        sys.exit(2)
     except KeyboardInterrupt:
         eprint(f"\n\n  {C.YELLOW}⚠ Interrupted by user.{C.RESET}\n")
         sys.exit(130)

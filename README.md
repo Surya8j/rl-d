@@ -89,11 +89,12 @@ finding collapsing into a single `exit(1)`:
 |------|---------|
 | `0` | Clean — no limit/block found |
 | `1` | Rate limit (429, confirmed 503, header exhaustion, throttling trend, or connection drops) |
-| `2` | Block status shifted mid-run |
+| `2` | CLI usage error / invalid URL (also argparse's own exit code) |
 | `3` | WAF/challenge triggered |
 | `4` | Silent block (corroborated body-size shift) |
 | `5` | IP-reputation issue (blocked from the first few requests) |
 | `6` | Target unreachable |
+| `7` | Block status shifted mid-run |
 
 ## Detection signals
 
@@ -101,11 +102,11 @@ finding collapsing into a single `exit(1)`:
 |--------|-------------|
 | Hard rate limit | HTTP 429 (503 requires 2+ occurrences — see below) |
 | Ambiguous 503 | HTTP 503 alone is reported but not asserted as a limit until it recurs |
-| Block / shift | 401/403/406/418/444 after a 200 baseline |
+| Block / shift | 401/403/406/418/444 after a clean baseline (first success of any status < 400) |
 | WAF / Cloudflare | Body signature match, or header signature (`cf-mitigated`, `x-sucuri-block`, `AkamaiGHost`, etc.) |
 | Silent block | Body-size shift beyond baseline mean ± 3·stdev, corroborated by a status or latency shift |
 | Throttling | Response-time regression slope + z-score deviation, relative to the measured baseline |
-| IP reputation | Block/challenge within first 3 requests |
+| IP reputation | Block/challenge on all of the first 3 requests with no clean response in between (else treated as a shift/limit) |
 | Exhaustion | `X-RateLimit-Remaining: 0` / `Retry-After` |
 
 Every report also carries a `detection_confidence` (`high`/`medium`/`low`, from
