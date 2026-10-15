@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import statistics
 import sys
 import time
@@ -33,15 +34,12 @@ from urllib.parse import urlparse
 try:
     from curl_cffi.requests import AsyncSession
 except ImportError:
-    sys.stderr.write(
-        "\n  ✖  Missing dependency: curl_cffi\n"
-        "     Install it with:  pip install curl_cffi\n\n"
-    )
-    sys.exit(1)
+    AsyncSession = None  # Verified at runtime in RateLimitDetector.run()
 
 
 # ─── Constants ───────────────────────────────────────────────────────────────
 DEFAULT_MAX_REQUESTS = 300
+HTTP_METHODS = ("GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS")
 # 429 is a high-confidence rate-limit signal. 503 is often a genuine outage, so
 # it only counts as a limit once it recurs (see AMBIGUOUS_503_CORROBORATION).
 TRUE_RATE_LIMIT_STATUS_CODES = {429}
@@ -179,6 +177,8 @@ class RequestResult:
     waf_type: str = ""
     body_size_shifted: bool = False
     sent_at: float = 0.0  # monotonic timestamp when the request was launched
+    backends: list[str] = field(default_factory=list)
+    retry_after: float | None = None
 
 
 # ─── Detection helpers (pure functions, easy to unit test) ───────────────────
@@ -211,8 +211,63 @@ def detect_waf_headers(resp_headers: dict) -> tuple[bool, str]:
 def extract_rate_limit_headers(resp_headers: dict) -> dict:
     keys = ("ratelimit", "rate-limit", "x-ratelimit", "retry-after",
             "x-retry-after", "x-rate-limit")
-    return {k: v for k, v in resp_headers.items()
+    return {k: v for k, v in (resp_headers or {}).items()
             if any(needle in k.lower() for needle in keys)}
+
+
+def parse_rate_limit_remaining(headers: dict) -> int | None:
+    """Parse remaining quota from legacy (X-RateLimit-Remaining) or IETF
+    structured (RateLimit: "default";r=0;t=30 / remaining=0) headers."""
+    candidates: list[int] = []
+    for k, v in (headers or {}).items():
+        kl = k.lower()
+        if "remaining" in kl:
+            try:
+                candidates.append(int(float(str(v).strip())))
+            except (TypeError, ValueError):
+                pass
+        elif kl in ("ratelimit", "x-ratelimit"):
+            for part in str(v).replace(",", ";").split(";"):
+                if "=" in part:
+                    pk, pv = part.split("=", 1)
+                    if pk.strip().lower() in ("r", "remaining"):
+                        try:
+                            candidates.append(int(float(pv.strip().strip('"'))))
+                        except (TypeError, ValueError):
+                            pass
+    return min(candidates) if candidates else None
+
+
+def parse_rate_limit_reset(headers: dict, now: float | None = None) -> float | None:
+    """Parse reset window (delta-seconds or Unix epoch timestamp) from
+    X-RateLimit-Reset / RateLimit-Reset or IETF RateLimit (...;t=30) headers."""
+    now_ts = time.time() if now is None else now
+    for k, v in (headers or {}).items():
+        kl = k.lower()
+        if "reset" in kl:
+            try:
+                val = float(str(v).strip())
+                if val >= 1_000_000_000_000:  # epoch milliseconds
+                    return max((val / 1000.0) - now_ts, 0.0)
+                if val >= 1_000_000_000:      # epoch seconds
+                    return max(val - now_ts, 0.0)
+                if val >= 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    for k, v in (headers or {}).items():
+        if k.lower() in ("ratelimit", "x-ratelimit"):
+            for part in str(v).replace(",", ";").split(";"):
+                if "=" in part:
+                    pk, pv = part.split("=", 1)
+                    if pk.strip().lower() in ("t", "reset"):
+                        try:
+                            val = float(pv.strip().strip('"'))
+                            if val >= 0:
+                                return val
+                        except (TypeError, ValueError):
+                            pass
+    return None
 
 
 def body_deviates(current: int, baseline_mean: float | None, baseline_stdev: float = 0.0,
@@ -248,7 +303,7 @@ def parse_retry_after(headers: dict) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
+        return max(float(value), 0.0)
     except (TypeError, ValueError):
         pass
     try:
@@ -273,6 +328,19 @@ def linreg_slope(xs: list[float], ys: list[float]) -> float:
     if denom == 0:
         return 0.0
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
+
+
+def percentile(sorted_vals: list[float], pct: float) -> float:
+    """Linear-interpolated percentile (0..100) over a pre-sorted list."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(idx)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = idx - lo
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
 # ─── Config ─────────────────────────────────────────────────────────────────
@@ -351,7 +419,7 @@ class RateLimitDetector:
                 allow_redirects=True,
                 stream=True,
             )
-            if self.config.data is not None and self.config.method in ("POST", "PUT", "PATCH"):
+            if self.config.data is not None and self.config.method not in ("GET", "HEAD"):
                 kwargs["data"] = self.config.data
             resp = await session.request(self.config.method, self.config.url, **kwargs)
             result.status = resp.status_code
@@ -360,9 +428,8 @@ class RateLimitDetector:
             # Stream the body with a hard memory cap. Previously the whole payload
             # was materialised via resp.text; a large file under high concurrency
             # could OOM the process. We only need a prefix for WAF signature
-            # matching — the true size comes from Content-Length when advertised,
-            # otherwise from a running byte count (the stream is still drained so
-            # latency and size stay accurate; only retained memory is bounded).
+            # matching — the stream is still drained so latency and decompressed
+            # byte count stay accurate; only retained memory is bounded.
             collected = bytearray()
             streamed = 0
             try:
@@ -381,42 +448,40 @@ class RateLimitDetector:
                 if hk.lower() == "content-length":
                     content_length = to_int(str(hv), -1)
                     break
-            result.body_size = content_length if content_length is not None and content_length >= 0 else streamed
-            self.ever_connected = True
-            self.status_code_counts[resp.status_code] = self.status_code_counts.get(resp.status_code, 0) + 1
+            # Prefer decompressed streamed byte count over Content-Length on non-HEAD
+            # requests so gzip/br compression variance doesn't skew body-size shifts.
+            if streamed > 0 or self.config.method != "HEAD":
+                result.body_size = streamed
+            else:
+                result.body_size = content_length if content_length is not None and content_length >= 0 else streamed
 
             rl_headers = extract_rate_limit_headers(resp_headers)
             if rl_headers:
                 result.rate_limit_headers = rl_headers
-                self.rate_limit_headers_found.update(rl_headers)
 
             result.waf_detected, result.waf_type = detect_waf(body)
             if not result.waf_detected:
                 result.waf_detected, result.waf_type = detect_waf_headers(resp_headers)
+            headers_lower = {k.lower(): v for k, v in resp_headers.items()}
             for key in ("server", "x-served-by", "x-backend", "x-upstream", "via"):
-                val = resp_headers.get(key, "")
+                val = headers_lower.get(key, "")
                 if val:
-                    self.backends_seen.add(f"{key}: {val}")
+                    result.backends.append(f"{key}: {val}")
 
-            # NOTE: baseline sampling and body-shift judgement are intentionally
-            # NOT done here. Under --concurrency > 1, send_request coroutines
-            # complete in non-deterministic order, so folding the baseline in at
-            # completion time would let a late request (#15) that finished first
-            # define the baseline. That work now happens in _record_baseline(),
-            # called from the driver loops in strict request-number order.
-
-            if result.status in TRUE_RATE_LIMIT_STATUS_CODES or result.status in AMBIGUOUS_STATUS_CODES:
-                retry_after = parse_retry_after(resp_headers)
-                if retry_after is not None:
-                    self.retry_after_seconds = retry_after
+            # NOTE: detector state mutations, baseline sampling, and body-shift
+            # judgement are intentionally NOT done here. Under --concurrency > 1,
+            # send_request coroutines complete in non-deterministic order, and late
+            # requests in a wave after the trigger request are discarded once the
+            # wave is evaluated in request-number order inside _record_baseline().
+            retry_after = parse_retry_after(resp_headers)
+            if retry_after is None:
+                retry_after = parse_rate_limit_reset(resp_headers)
+            if retry_after is not None:
+                result.retry_after = retry_after
 
         except Exception as e:  # noqa: BLE001 - report any transport failure
             result.response_time = time.monotonic() - start
             result.error = str(e)
-            if "timeout" in result.error.lower() or "timed out" in result.error.lower():
-                self.timeout_errors += 1
-            else:
-                self.connection_errors += 1
         return result
 
     # ── progress line ──
@@ -443,23 +508,57 @@ class RateLimitDetector:
             line += f"  {C.YELLOW}⚠ {warning}{C.RESET}"
         eprint(line)
 
-    # ── baseline sampling (order-sensitive — driven in request order) ──
+    # ── baseline sampling & ordered state accounting ──
     def _record_baseline(self, r: RequestResult):
-        """Fold a result into the baseline distribution and flag a body-size shift.
+        """Fold a result into detector counters, the baseline distribution, and
+        flag a body-size shift.
 
         Called from the driver loops in strict request-number order (NOT inside
         send_request), so a concurrent wave's completion order can't scramble
-        which samples form the baseline.
+        which samples form the baseline or inflate status counts past the first
+        triggering request.
 
-        The baseline is anchored to the first *successful* response of any status
-        (< 400), not hard-coded to 200 — an API whose clean response is 201/204/
-        etc. still gets body/latency/status-shift detection.
+        The baseline is anchored to the first *clean* successful response of any
+        status (200 <= status < 400 and not waf_detected), not hard-coded to 200.
         """
         if r.error is not None:
+            if "timeout" in r.error.lower() or "timed out" in r.error.lower():
+                self.timeout_errors += 1
+            else:
+                self.connection_errors += 1
             return
-        if r.status < 400 and self.baseline_status is None:
+
+        self.ever_connected = True
+        self.status_code_counts[r.status] = self.status_code_counts.get(r.status, 0) + 1
+        if r.rate_limit_headers:
+            self.rate_limit_headers_found.update(r.rate_limit_headers)
+        for b in r.backends:
+            self.backends_seen.add(b)
+        rem = parse_rate_limit_remaining(r.rate_limit_headers) if r.rate_limit_headers else None
+        retry_after = r.retry_after
+        if retry_after is None and r.rate_limit_headers:
+            retry_after = parse_retry_after(r.rate_limit_headers)
+            if retry_after is None:
+                retry_after = parse_rate_limit_reset(r.rate_limit_headers)
+            if retry_after is not None:
+                r.retry_after = retry_after
+        if retry_after is not None and (
+            r.status in TRUE_RATE_LIMIT_STATUS_CODES
+            or r.status in AMBIGUOUS_STATUS_CODES
+            or r.status in BLOCK_STATUS_CODES
+            or r.waf_detected
+            or (rem is not None and rem <= 0)
+        ):
+            self.retry_after_seconds = retry_after
+
+        if 200 <= r.status < 400 and not r.waf_detected and self.baseline_status is None:
             self.baseline_status = r.status
-        if r.status == self.baseline_status and len(self.baseline_body_sizes) < BASELINE_SAMPLE_SIZE:
+        if (
+            self.baseline_status is not None
+            and r.status == self.baseline_status
+            and not r.waf_detected
+            and len(self.baseline_body_sizes) < BASELINE_SAMPLE_SIZE
+        ):
             self.baseline_body_sizes.append(r.body_size)
             self.baseline_time_samples.append(r.response_time)
             if len(self.baseline_body_sizes) >= 2:
@@ -485,33 +584,50 @@ class RateLimitDetector:
     # ── per-result evaluation (order-tolerant) ──
     def _evaluate(self, r: RequestResult) -> tuple[bool, str, str | None]:
         n = r.request_num
-        if n <= 3 and (r.status in BLOCK_STATUS_CODES or r.waf_detected):
+        prior_clean = any(
+            rr.request_num < n and rr.error is None and 200 <= rr.status < 400 and not rr.waf_detected
+            for rr in self.results
+        )
+        if not prior_clean and (r.status in BLOCK_STATUS_CODES or r.waf_detected):
             # A pre-existing block (bad IP reputation, geo-block, or an endpoint
-            # that simply requires auth) means we were blocked from the very first
-            # request. If a clean response came earlier, this is a *shift* (a fast
-            # rate limit or status change), NOT a pre-existing condition — fall
-            # through and let the shift/limit branches classify it correctly.
-            prior_clean = any(
-                rr.request_num < n and rr.error is None and 200 <= rr.status < 400
-                for rr in self.results
+            # that simply requires auth) means we were blocked with no clean
+            # response yet. If a clean response came earlier, this is a *shift*
+            # (a fast rate limit or status change), NOT a pre-existing condition.
+            self._progress(r, "early block/challenge — possible pre-existing block / auth / IP reputation")
+            early_blocks = sum(
+                1 for rr in self.results
+                if rr.request_num <= n and rr.error is None and (rr.status in BLOCK_STATUS_CODES or rr.waf_detected)
             )
-            if not prior_clean:
-                self._progress(r, "early block/challenge — possible pre-existing block / auth / IP reputation")
-                early_blocks = sum(
-                    1 for rr in self.results
-                    if rr.request_num <= 3 and (rr.status in BLOCK_STATUS_CODES or rr.waf_detected)
+            if early_blocks >= 3:
+                self.ip_reputation_issue = True
+                if r.waf_detected:
+                    self.waf_challenge_detected = True
+                    self.waf_type = r.waf_type
+                return (True,
+                        "Blocked/challenged on the first requests with no clean response in "
+                        "between — pre-existing block (IP reputation, geo-block, or authentication "
+                        "required), not a rate limit",
+                        "ip_reputation")
+            return False, "", None
+
+        if r.waf_detected:
+            self.waf_challenge_detected = True
+            self.waf_type = r.waf_type
+            if r.status in TRUE_RATE_LIMIT_STATUS_CODES:
+                self._progress(r, f"RATE LIMIT STATUS CODE ({r.waf_type})")
+                return (
+                    True,
+                    self._with_retry_after(f"HTTP {r.status} ({r.waf_type}) returned at request #{n}"),
+                    "rate_limit",
                 )
-                # Confirm only once the block has persisted across all of the first
-                # three requests with no clean response in between; set the flag at
-                # that point (not on request #1) so it can't linger after a recovery.
-                if n == 3 and early_blocks == 3:
-                    self.ip_reputation_issue = True
-                    return (True,
-                            "Blocked/challenged on the first requests with no clean response in "
-                            "between — pre-existing block (IP reputation, geo-block, or authentication "
-                            "required), not a rate limit",
-                            "ip_reputation")
-                return False, "", None
+            self._progress(r, f"{r.waf_type} challenge detected")
+            return (
+                True,
+                self._with_retry_after(
+                    f"{r.waf_type} challenge/captcha triggered (HTTP {r.status}) at request #{n}"
+                ),
+                "waf_challenge",
+            )
 
         if r.status in TRUE_RATE_LIMIT_STATUS_CODES:
             self._progress(r, "RATE LIMIT STATUS CODE")
@@ -531,16 +647,11 @@ class RateLimitDetector:
                 f"— service unavailable / possible rate limit, not a confirmed 429"),
                 "rate_limit_ambiguous")
 
-        if r.status in BLOCK_STATUS_CODES and n > 3 and self.baseline_status and self.baseline_status != r.status:
+        if r.status in BLOCK_STATUS_CODES and self.baseline_status is not None and self.baseline_status != r.status:
             self._progress(r, "status code shifted to block")
-            return (True, f"Status shifted from {self.baseline_status} to {r.status} at request #{n}",
-                    "block_status_shift")
-
-        if r.waf_detected and n > 3 and not self.waf_challenge_detected:
-            self.waf_challenge_detected = True
-            self.waf_type = r.waf_type
-            self._progress(r, f"{r.waf_type} challenge detected")
-            return True, f"{r.waf_type} challenge/captcha triggered at request #{n}", "waf_challenge"
+            return (True, self._with_retry_after(
+                f"Status shifted from {self.baseline_status} to {r.status} at request #{n}"),
+                "block_status_shift")
 
         if r.body_size_shifted and n > 5 and self.body_size_shifts >= 3:
             # Item 9: a body-size shift alone can be dynamic content (ads, timestamps,
@@ -560,7 +671,7 @@ class RateLimitDetector:
 
         if r.error:
             self._progress(r, f"connection error: {r.error[:50]}")
-            if not self.ever_connected and self.connection_errors >= 3:
+            if not self.ever_connected and self.connection_errors + self.timeout_errors >= 3:
                 self.target_unreachable = True
                 return (True, "Target appears unreachable (no successful connection). Check URL, network, or firewall.",
                         "unreachable")
@@ -572,15 +683,12 @@ class RateLimitDetector:
             return False, "", None
 
         if r.rate_limit_headers:
-            for k, v in r.rate_limit_headers.items():
-                if "remaining" in k.lower():
-                    try:
-                        if int(v) <= 0:
-                            self._progress(r, "rate limit remaining = 0")
-                            return (True, f"Rate limit header shows 0 remaining at request #{n}",
-                                    "rate_limit_header")
-                    except (ValueError, TypeError):
-                        pass
+            rem = parse_rate_limit_remaining(r.rate_limit_headers)
+            if rem is not None and rem <= 0:
+                self._progress(r, "rate limit remaining = 0")
+                return (True, self._with_retry_after(
+                    f"Rate limit header shows 0 remaining at request #{n}"),
+                    "rate_limit_header")
 
         warning = "body size shifted" if r.body_size_shifted else ""
         self._progress(r, warning)
@@ -632,7 +740,8 @@ class RateLimitDetector:
             signals += 1
         if self.body_size_shifts >= 3:
             signals += 1
-        if any("remaining" in k.lower() for k in self.rate_limit_headers_found):
+        if any("remaining" in k.lower() or k.lower() in ("ratelimit", "x-ratelimit")
+               for k in self.rate_limit_headers_found):
             signals += 1
         return signals
 
@@ -699,18 +808,28 @@ class RateLimitDetector:
         if baseline_mean <= 0:
             return False, ""
 
+        span = max(xs[-1] - xs[0], 1)
         relative_slope = slope / baseline_mean  # fraction of baseline mean, per request
+        total_relative_change = (slope * span) / baseline_mean  # fraction of baseline mean across run
         if baseline_stdev > 0:
             late_deviation = (late - baseline_mean) / baseline_stdev  # z-score
+            deviation_sig = late_deviation > 3
             deviation_desc = f"{late_deviation:.1f}σ above baseline"
         else:
             late_deviation = (late - baseline_mean) / baseline_mean
+            deviation_sig = late_deviation > 0.5
             deviation_desc = f"{late_deviation*100:.0f}% above baseline"
 
-        if relative_slope > 0.03 and late_deviation > 3:
+        latency_floor = max(BASELINE_ABS_FLOOR_SECONDS, BASELINE_REL_FLOOR_LATENCY * baseline_mean)
+        if (
+            (relative_slope > 0.03 or total_relative_change > 0.5)
+            and deviation_sig
+            and (late - baseline_mean) > latency_floor
+        ):
             return True, (
                 f"Response time trending up: {early:.3f}s → {late:.3f}s "
                 f"(baseline {baseline_mean:.3f}s, slope {relative_slope*100:.1f}%/req, "
+                f"+{total_relative_change*100:.0f}% over {span} reqs, "
                 f"{deviation_desc}) — possible progressive throttling"
             )
         return False, ""
@@ -760,11 +879,12 @@ class RateLimitDetector:
                     if detected and not self.rate_limit_detected:
                         self._mark_detected(reason, r.request_num, signal_type)
                         stop = True
+                        break
                 if stop:
                     return
                 t, why = self._throttling_trend()
                 if t:
-                    self._mark_detected(why, counter, "throttling_trend")
+                    self._mark_detected(why, len(self.results), "throttling_trend")
                     return
                 if self._duration_cap_exceeded():
                     self._stop_for_duration_cap()
@@ -796,50 +916,49 @@ class RateLimitDetector:
             self._record_baseline(r)
             detected, reason, signal_type = self._evaluate(r)
 
-            # _evaluate is the primary verdict — it covers header-based limits
-            # (remaining=0), silent blocks, WAF challenges, status shifts and
-            # connection drops that the coarse status-only check below misses.
-            # is_limit_signal is kept only as a backstop for a block/limit that
-            # was present from the very first request, which _evaluate's ">3 /
-            # shift" guards deliberately skip.
+            is_clean_success = (
+                r.error is None
+                and 200 <= r.status < 400
+                and not r.waf_detected
+                and (self.baseline_status is None or r.status == self.baseline_status)
+            )
+            # When a clean 2xx response carries Remaining: 0, this request itself
+            # succeeded and consumed the final token of the allowance.
+            if is_clean_success and signal_type == "rate_limit_header":
+                ok_before_limit += 1
+
             is_limit_signal = (
                 r.status in TRUE_RATE_LIMIT_STATUS_CODES
                 or (r.status in AMBIGUOUS_STATUS_CODES
                     and self.ambiguous_503_count >= AMBIGUOUS_503_CORROBORATION)
-                or (r.status in BLOCK_STATUS_CODES and r.request_num > 3)
-                or (r.waf_detected and r.request_num > 3)
+                or (r.status in BLOCK_STATUS_CODES and self.baseline_status is not None)
+                or (r.waf_detected and self.baseline_status is not None)
             )
             if (detected or is_limit_signal) and limited_at is None:
                 limited_at = r.request_num
                 if signal_type is None:
-                    # is_limit_signal's own criteria can fire even when _evaluate's
-                    # narrower branch didn't (e.g. a block status that never "shifted"
-                    # because it was already present from request #1) — derive a
-                    # reasonable signal_type from the response itself in that case.
-                    if r.status in TRUE_RATE_LIMIT_STATUS_CODES:
+                    if r.waf_detected:
+                        signal_type = "waf_challenge"
+                    elif r.status in TRUE_RATE_LIMIT_STATUS_CODES:
                         signal_type = "rate_limit"
                     elif r.status in AMBIGUOUS_STATUS_CODES:
                         signal_type = "rate_limit_ambiguous"
                     elif r.status in BLOCK_STATUS_CODES:
                         signal_type = "block_status_shift"
-                    elif r.waf_detected:
-                        signal_type = "waf_challenge"
                 self._mark_detected(
                     self._with_retry_after(reason or f"first limit signal at request #{r.request_num}"),
                     r.request_num,
                     signal_type,
                 )
-                self.threshold_estimate = ok_before_limit
+                if signal_type in ("unreachable", "ip_reputation"):
+                    self.threshold_estimate = None
+                else:
+                    self.threshold_estimate = ok_before_limit
                 # Never keep hammering after a limit signal: report what we measured
                 # and stop cleanly rather than sleeping-and-retrying against a target
                 # that may already be tracking us as abusive.
                 return True
-            # Count as "allowance used" only genuine clean responses: matching the
-            # established baseline status and carrying no WAF/challenge signal. A
-            # redirect that was followed to a login/challenge page, or a WAF
-            # interstitial, must not inflate the measured allowance.
-            if (r.error is None and 200 <= r.status < 400 and not r.waf_detected
-                    and (self.baseline_status is None or r.status == self.baseline_status)):
+            if is_clean_success:
                 ok_before_limit += 1
             return False
 
@@ -862,6 +981,13 @@ class RateLimitDetector:
                     break
             if stop:
                 break
+            if counter % 50 == 0 or cfg.concurrency > 1:
+                t, why = self._throttling_trend()
+                if t:
+                    limited_at = len(self.results)
+                    self._mark_detected(why, limited_at, "throttling_trend")
+                    self.threshold_estimate = ok_before_limit
+                    break
             elapsed = time.monotonic() - window_start
             if elapsed >= cfg.window:
                 break
@@ -873,11 +999,22 @@ class RateLimitDetector:
 
         elapsed = time.monotonic() - window_start
         if limited_at is None:
-            if not self.quiet:
+            t, why = self._throttling_trend()
+            if t:
+                limited_at = len(self.results)
+                self._mark_detected(why, limited_at, "throttling_trend")
+                self.threshold_estimate = ok_before_limit
+            elif not self.quiet:
                 eprint(f"  {C.GREEN}No limit hit{C.RESET} — {ok_before_limit} requests "
                        f"succeeded in {elapsed:.1f}s with no throttling.")
 
     async def run(self):
+        if AsyncSession is None:
+            sys.stderr.write(
+                "\n  ✖  Missing dependency: curl_cffi\n"
+                "     Install it with:  pip install curl_cffi\n\n"
+            )
+            sys.exit(2)
         cfg = self.config
         self.run_start = time.monotonic()
         self.started_at = datetime.now(timezone.utc).isoformat()
@@ -931,12 +1068,17 @@ class RateLimitDetector:
         times = [r.response_time for r in self.results if r.error is None]
         stats = {}
         if times:
+            sorted_times = sorted(times)
             stats = {
                 "count": len(times),
                 "avg": round(statistics.mean(times), 4),
-                "min": round(min(times), 4),
-                "max": round(max(times), 4),
+                "min": round(sorted_times[0], 4),
+                "max": round(sorted_times[-1], 4),
                 "stdev": round(statistics.stdev(times), 4) if len(times) > 1 else 0.0,
+                "p50": round(percentile(sorted_times, 50), 4),
+                "p90": round(percentile(sorted_times, 90), 4),
+                "p95": round(percentile(sorted_times, 95), 4),
+                "p99": round(percentile(sorted_times, 99), 4),
             }
         return {
             "tool": "rl-d",
@@ -1018,11 +1160,16 @@ class RateLimitDetector:
 
         times = [r.response_time for r in self.results if r.error is None]
         if times:
+            sorted_times = sorted(times)
             eprint(f"\n  {C.BOLD}Response Time:{C.RESET}")
             if len(times) >= 5:
                 eprint(f"    baseline(5): {statistics.mean(times[:5]):.3f}s")
-            eprint(f"    avg {statistics.mean(times):.3f}s   min {min(times):.3f}s   max {max(times):.3f}s"
+            eprint(f"    avg {statistics.mean(times):.3f}s   min {sorted_times[0]:.3f}s   max {sorted_times[-1]:.3f}s"
                    + (f"   stdev {statistics.stdev(times):.3f}s" if len(times) > 1 else ""))
+            eprint(f"    p50 {percentile(sorted_times, 50):.3f}s   "
+                   f"p90 {percentile(sorted_times, 90):.3f}s   "
+                   f"p95 {percentile(sorted_times, 95):.3f}s   "
+                   f"p99 {percentile(sorted_times, 99):.3f}s")
 
         if self.status_code_counts:
             eprint(f"\n  {C.BOLD}Status Codes:{C.RESET}")
@@ -1053,7 +1200,7 @@ class RateLimitDetector:
         eprint(f"\n{'═' * 64}\n")
 
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 BANNER = r"""
   ██████╗     ██╗                   ██████╗
@@ -1101,8 +1248,10 @@ def gather_inputs_interactive() -> Config:
     target_type = prompt_input("Target type? (api / webpage)", default="webpage").lower()
     if target_type not in ("api", "webpage"):
         target_type = "webpage"
-    method = prompt_input("HTTP method? (GET / POST / HEAD / PUT / PATCH)", default="GET").upper()
-    if method not in ("GET", "POST", "HEAD", "PUT", "PATCH"):
+    method = prompt_input(
+        f"HTTP method? ({' / '.join(HTTP_METHODS)})", default="GET"
+    ).upper()
+    if method not in HTTP_METHODS:
         method = "GET"
 
     # One header per prompt (blank to finish) — a single comma-separated line
@@ -1119,7 +1268,7 @@ def gather_inputs_interactive() -> Config:
             eprint(f"  {C.RED}✖{C.RESET} Expected 'Key: Value'.")
 
     data = None
-    if method in ("POST", "PUT", "PATCH"):
+    if method not in ("GET", "HEAD"):
         data = prompt_input("Request body / data? (blank for none)") or None
 
     cookies = prompt_input("Cookie string?")
@@ -1143,7 +1292,7 @@ def gather_inputs_interactive() -> Config:
     return Config(
         url=url, target_type=target_type, method=method, custom_headers=headers,
         cookies=cookies, data=data, delay_mode=delay, delay_seconds=DELAY_MODES[delay],
-        timeout=timeout, max_requests=max(1, max_requests), concurrency=max(1, conc),
+        timeout=max(1, timeout), max_requests=max(1, max_requests), concurrency=max(1, conc),
         mode=mode, verify=verify, max_duration=max_duration,
     )
 
@@ -1161,6 +1310,77 @@ def normalise_url(url: str) -> str:
     if not urlparse(url).netloc:
         raise ValueError(f"Invalid URL: {url}")
     return url
+
+
+def parse_raw_request(raw: str, default_scheme: str = "https") -> dict:
+    """Parse a Burp Suite / Caido / ZAP raw HTTP request (string or file path) into components.
+
+    Returns dict with keys: url, method, headers, cookies, data, target_type.
+    """
+    if raw and "\n" not in raw and "\r" not in raw and os.path.isfile(raw):
+        with open(raw, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    cleaned = (raw or "").lstrip("\r\n")
+    if not cleaned.strip():
+        raise ValueError("Empty raw HTTP request file")
+    if "\r\n\r\n" in cleaned:
+        head_block, body = cleaned.split("\r\n\r\n", 1)
+    elif "\n\n" in cleaned:
+        head_block, body = cleaned.split("\n\n", 1)
+    else:
+        head_block, body = cleaned, ""
+
+    lines = head_block.splitlines()
+    req_parts = lines[0].strip().split()
+    if len(req_parts) < 2:
+        raise ValueError(f"Invalid HTTP request line: {lines[0]!r}")
+    method = req_parts[0].upper()
+    target = req_parts[1]
+    if method not in HTTP_METHODS:
+        raise ValueError(f"Unsupported HTTP method in request file: {method}")
+
+    headers: dict[str, str] = {}
+    cookies_list: list[str] = []
+    host = ""
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        if ":" not in line:
+            raise ValueError(f"Malformed header in request file: {line!r}")
+        k, v = line.split(":", 1)
+        k_clean, v_clean = k.strip(), v.strip()
+        if not k_clean:
+            raise ValueError(f"Malformed header in request file: {line!r}")
+        kl = k_clean.lower()
+        if kl == "host":
+            host = v_clean
+        elif kl == "cookie":
+            if v_clean:
+                cookies_list.append(v_clean)
+        elif kl in ("content-length", "transfer-encoding", "connection"):
+            continue
+        else:
+            headers[k_clean] = v_clean
+
+    if target.startswith(("http://", "https://")):
+        url = normalise_url(target)
+    else:
+        if not host:
+            raise ValueError("Raw HTTP request is missing a Host header")
+        path = target if target.startswith("/") else f"/{target}"
+        url = normalise_url(f"{default_scheme}://{host}{path}")
+
+    ct_accept = f"{headers.get('Content-Type', '')} {headers.get('Accept', '')}".lower()
+    inferred_type = "api" if ("json" in ct_accept or "/api/" in url.lower()) else "webpage"
+
+    return {
+        "url": url,
+        "method": method,
+        "headers": headers,
+        "cookies": "; ".join(cookies_list),
+        "data": body if body != "" else None,
+        "target_type": inferred_type,
+    }
 
 
 def to_int(s: str, default: int) -> int:
@@ -1182,17 +1402,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         prog="rl-d",
         description="Detect and measure rate limiting, WAF challenges, and silent "
                     "blocks on web apps you are authorised to test.",
-        epilog="Run with no --url to launch the interactive wizard.",
+        epilog="Run with no --url / --request to launch the interactive wizard.",
     )
     p.add_argument("-u", "--url", help="target URL")
+    p.add_argument("-r", "--request", dest="request_file", default=None, metavar="PATH",
+                   help="load URL, method, headers, cookies, and body from a raw HTTP request file (Burp / Caido)")
     p.add_argument("-t", "--type", dest="target_type", choices=["api", "webpage"],
                    default="webpage", help="target type (default: webpage)")
     p.add_argument("-X", "--method", default="GET",
-                   choices=["GET", "POST", "HEAD", "PUT", "PATCH"], help="HTTP method")
+                   choices=list(HTTP_METHODS), help="HTTP method")
     p.add_argument("-H", "--header", action="append", default=[], metavar="K:V",
                    help="custom header (repeatable)")
     p.add_argument("-b", "--cookie", default="", help="cookie string")
-    p.add_argument("-d", "--data", default=None, help="request body for POST/PUT/PATCH")
+    p.add_argument("-d", "--data", default=None, help="request body (auto-selects POST when -X is omitted)")
     p.add_argument("-c", "--concurrency", type=int, default=1,
                    help="parallel requests per wave (default: 1 = sequential)")
     p.add_argument("-n", "--max-requests", type=int, default=DEFAULT_MAX_REQUESTS,
@@ -1218,27 +1440,74 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("-y", "--yes", action="store_true",
                    help="skip the authorisation confirmation prompt (for scripting)")
     p.add_argument("-V", "--version", action="version", version=f"rl-d {VERSION}")
-    return p.parse_args(argv)
+    ns = p.parse_args(argv)
+    ns._explicit_method = any(
+        arg in ("-X", "--method") or arg.startswith(("-X", "--method=")) for arg in argv
+    )
+    ns._explicit_type = any(
+        arg in ("-t", "--type") or arg.startswith(("-t", "--type=")) for arg in argv
+    )
+    return ns
 
 
 def config_from_args(a: argparse.Namespace) -> Config:
-    headers = {}
+    if a.max_requests < 1:
+        raise ValueError(f"--max-requests must be >= 1 (got {a.max_requests})")
+    if a.concurrency < 1:
+        raise ValueError(f"--concurrency must be >= 1 (got {a.concurrency})")
+    if a.timeout <= 0:
+        raise ValueError(f"--timeout must be > 0 (got {a.timeout})")
+    if a.window <= 0:
+        raise ValueError(f"--window must be > 0 (got {a.window})")
+    if a.max_duration is not None and a.max_duration <= 0:
+        raise ValueError(f"--max-duration must be > 0 (got {a.max_duration})")
+
+    req_file = getattr(a, "request_file", None)
+    if req_file:
+        try:
+            with open(req_file, "r", encoding="utf-8", errors="replace") as f:
+                raw_content = f.read()
+        except OSError as e:
+            raise ValueError(f"Cannot read request file {req_file!r}: {e}") from e
+        parsed = parse_raw_request(raw_content)
+        url = normalise_url(a.url) if a.url else parsed["url"]
+        method = a.method if getattr(a, "_explicit_method", False) else parsed["method"]
+        target_type = a.target_type if getattr(a, "_explicit_type", False) else parsed["target_type"]
+        headers = dict(parsed["headers"])
+        cookies = a.cookie if a.cookie else parsed["cookies"]
+        data = a.data if a.data is not None else parsed["data"]
+    else:
+        if not a.url:
+            raise ValueError("Target URL (-u/--url) or raw request file (-r/--request) is required")
+        url = normalise_url(a.url)
+        method = a.method
+        if a.data is not None and not getattr(a, "_explicit_method", False) and method == "GET":
+            method = "POST"
+        target_type = a.target_type
+        headers = {}
+        cookies = a.cookie
+        data = a.data
+
     for h in a.header:
-        if ":" in h:
-            k, v = h.split(":", 1)
-            headers[k.strip()] = v.strip()
+        if ":" not in h:
+            raise ValueError(f"Invalid header {h!r} — expected 'Key: Value' format")
+        k, v = h.split(":", 1)
+        if not k.strip():
+            raise ValueError(f"Invalid header {h!r} — header name cannot be empty")
+        headers[k.strip()] = v.strip()
+
     return Config(
-        url=normalise_url(a.url),
-        target_type=a.target_type,
-        method=a.method,
+        url=url,
+        target_type=target_type,
+        method=method,
         custom_headers=headers,
-        cookies=a.cookie,
-        data=a.data,
+        cookies=cookies,
+        data=data,
         delay_mode=a.delay,
         delay_seconds=DELAY_MODES[a.delay],
         timeout=a.timeout,
         max_requests=a.max_requests,
-        concurrency=max(1, a.concurrency),
+        concurrency=a.concurrency,
         proxy=a.proxy,
         mode="discover" if a.discover else "scan",
         window=a.window,
@@ -1276,7 +1545,7 @@ def main(argv: list[str] | None = None):
         print_banner()
 
     try:
-        if args.url:
+        if args.url or getattr(args, "request_file", None):
             config = config_from_args(args)
         else:
             config = gather_inputs_interactive()

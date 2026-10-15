@@ -21,7 +21,10 @@ else
     say "pipx not found — installing into a local venv + symlink…"
     VENV="${HOME}/.local/share/rl-d/venv"
     mkdir -p "${BIN}"
-    python3 -m venv "${VENV}"
+    if ! python3 -m venv "${VENV}" >/dev/null 2>&1; then
+        say "✖ Error: 'python3 -m venv' failed (on Debian/Ubuntu, install: sudo apt install python3-venv)"
+        exit 1
+    fi
     "${VENV}/bin/pip" install -q --upgrade pip
     "${VENV}/bin/pip" install -q "${SCRIPT_DIR}"
     ln -sf "${VENV}/bin/rl-d" "${BIN}/rl-d"
@@ -29,8 +32,15 @@ else
     say "✔ Installed to ${BIN}/rl-d"
     case ":${PATH}:" in
         *":${BIN}:"*) ;;
-        *) say "⚠ Add ${BIN} to your PATH, then reopen your shell:"
-           say "    echo 'export PATH=\"${BIN}:\$PATH\"' >> ~/.zshrc" ;;
+        *)
+            RC_FILE="~/.bashrc"
+            case "${SHELL:-}" in
+                */zsh) RC_FILE="~/.zshrc" ;;
+                */fish) RC_FILE="~/.config/fish/config.fish" ;;
+            esac
+            say "⚠ Add ${BIN} to your PATH, then reopen your shell:"
+            say "    echo 'export PATH=\"${BIN}:\$PATH\"' >> ${RC_FILE}"
+            ;;
     esac
     say "  Run:  rl-d --help"
 fi

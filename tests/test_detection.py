@@ -1,12 +1,52 @@
-"""Unit tests for rl-d's pure detection helpers. Run: python3 -m pytest -q"""
+"""Unit and async integration tests for rl-d's detection engine and helpers.
+
+Run with pytest:
+    python3 -m pytest -q
+Or with stdlib unittest (no external dependencies required):
+    python3 -m unittest discover -s tests -v
+"""
+import asyncio
+import contextlib
 import os
 import sys
+import tempfile
+import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+try:
+    import pytest
+    raises = pytest.raises
+except ImportError:
+    @contextlib.contextmanager
+    def raises(exc_type):
+        try:
+            yield
+        except exc_type:
+            return
+        raise AssertionError(f"Expected {exc_type.__name__} to be raised")
+
 from ratelimit_detect import (  # noqa: E402
-    detect_waf, detect_waf_headers, extract_rate_limit_headers, body_deviates, linreg_slope,
-    normalise_url, to_int, to_float, Config, parse_retry_after,
+    VERSION,
+    EXIT_CODE_BY_SIGNAL,
+    HTTP_METHODS,
+    Config,
+    RequestResult,
+    RateLimitDetector,
+    detect_waf,
+    detect_waf_headers,
+    extract_rate_limit_headers,
+    body_deviates,
+    linreg_slope,
+    percentile,
+    normalise_url,
+    to_int,
+    to_float,
+    parse_retry_after,
+    parse_rate_limit_remaining,
+    parse_rate_limit_reset,
+    parse_raw_request,
+    parse_args,
 )
 
 
@@ -73,15 +113,13 @@ def test_body_deviates_floor_absorbs_tiny_jitter():
 
 
 def test_normalise_url_raises_on_invalid():
-    import pytest
-    with pytest.raises(ValueError):
+    with raises(ValueError):
         normalise_url("http://")
-    with pytest.raises(ValueError):
+    with raises(ValueError):
         normalise_url("")
 
 
 def test_baseline_status_and_exit_codes():
-    from ratelimit_detect import EXIT_CODE_BY_SIGNAL
     # block_status_shift must not collide with the CLI/usage exit code 2.
     assert EXIT_CODE_BY_SIGNAL["block_status_shift"] != 2
     assert EXIT_CODE_BY_SIGNAL["block_status_shift"] == 7
@@ -94,13 +132,16 @@ def test_config_data_and_max_requests_roundtrip():
     assert cfg.verify is False
 
 
-def _drive(statuses):
-    """Feed a status sequence through record_baseline + evaluate in request order."""
-    from ratelimit_detect import RateLimitDetector, RequestResult
+def _drive(items):
+    """Feed a sequence of statuses or RequestResults through record_baseline + evaluate."""
     det = RateLimitDetector(Config(url="https://x"), quiet=True)
     verdicts = []
-    for i, st in enumerate(statuses, 1):
-        r = RequestResult(request_num=i, status=st, body_size=1000, response_time=0.1)
+    for i, item in enumerate(items, 1):
+        if isinstance(item, RequestResult):
+            r = item
+            r.request_num = i
+        else:
+            r = RequestResult(request_num=i, status=item, body_size=1000, response_time=0.1)
         det.results.append(r)
         det._record_baseline(r)
         verdicts.append(det._evaluate(r))
@@ -114,16 +155,49 @@ def test_baseline_anchors_on_non_200_success():
     assert len(det.baseline_body_sizes) == 5
 
 
+def test_baseline_ignores_200_waf_challenge():
+    # A 200 status carrying a WAF interstitial must NOT anchor or pollute baseline sizes.
+    det, _ = _drive([
+        RequestResult(request_num=1, status=200, body_size=8500, response_time=0.1,
+                      waf_detected=True, waf_type="Cloudflare"),
+        RequestResult(request_num=2, status=200, body_size=1200, response_time=0.1),
+    ])
+    assert det.baseline_status == 200
+    assert det.baseline_body_sizes == [1200]
+
+
 def test_ip_reputation_persistent_block():
     det, v = _drive([403, 403, 403])
     assert v[2][2] == "ip_reputation"
     assert det.ip_reputation_issue is True
 
 
+def test_ip_reputation_with_transient_error_then_persistent_blocks():
+    # [ERR, 403, 403, 403] or [500, 403, 403, 403] has no clean responses and 3 blocks -> ip_reputation
+    det, v = _drive([
+        RequestResult(request_num=1, status=None, error="ReadTimeout", response_time=1.0),
+        RequestResult(request_num=2, status=403, body_size=500, response_time=0.1),
+        RequestResult(request_num=3, status=403, body_size=500, response_time=0.1),
+        RequestResult(request_num=4, status=403, body_size=500, response_time=0.1),
+    ])
+    assert v[3] == (True, v[3][1], "ip_reputation")
+    assert det.ip_reputation_issue is True
+
+
 def test_ip_reputation_not_triggered_by_fast_limit():
-    # 200,200 then a block at #3 is a fast limit / shift, NOT a pre-existing ban.
+    # 200, 200 then a block at #3 is a fast limit / shift, NOT a pre-existing ban,
+    # and must immediately trigger block_status_shift on request #3!
     det, v = _drive([200, 200, 403])
-    assert v[2][2] != "ip_reputation"
+    assert v[2][0] is True
+    assert v[2][2] == "block_status_shift"
+    assert det.ip_reputation_issue is False
+
+
+def test_fast_limit_at_request_2_detected():
+    # Even a 1-request allowance ([200, 403]) must immediately trigger block_status_shift at #2.
+    det, v = _drive([200, 403])
+    assert v[1][0] is True
+    assert v[1][2] == "block_status_shift"
     assert det.ip_reputation_issue is False
 
 
@@ -131,6 +205,45 @@ def test_ip_reputation_flag_does_not_linger_after_recovery():
     # Blocked at #1 but recovers — the flag must not be left set.
     det, _ = _drive([403, 200, 200])
     assert det.ip_reputation_issue is False
+
+
+def test_waf_403_and_503_classify_as_waf_challenge():
+    # Cloudflare/Akamai/AWS WAF returning 403 or 503 with WAF signatures after clean
+    # traffic must classify as waf_challenge (exit code 3) and record waf_type.
+    det403, v403 = _drive([
+        RequestResult(request_num=1, status=200, body_size=1000, response_time=0.1),
+        RequestResult(request_num=2, status=403, body_size=4500, response_time=0.1,
+                      waf_detected=True, waf_type="Cloudflare"),
+    ])
+    assert v403[1][0] is True
+    assert v403[1][2] == "waf_challenge"
+    assert det403.waf_challenge_detected is True
+    assert det403.waf_type == "Cloudflare"
+
+    # A single 503 carrying a Cloudflare JS challenge is a WAF challenge, NOT an ambiguous 503 outage!
+    det503, v503 = _drive([
+        RequestResult(request_num=1, status=200, body_size=1000, response_time=0.1),
+        RequestResult(request_num=2, status=503, body_size=4500, response_time=0.1,
+                      waf_detected=True, waf_type="Cloudflare"),
+    ])
+    assert v503[1][0] is True
+    assert v503[1][2] == "waf_challenge"
+    assert det503.waf_challenge_detected is True
+    assert det503.waf_type == "Cloudflare"
+
+
+def test_waf_429_preserves_waf_attribution():
+    # A 429 from Cloudflare is a hard rate_limit, and must also record waf_type.
+    det, v = _drive([
+        RequestResult(request_num=1, status=200, body_size=1000, response_time=0.1),
+        RequestResult(request_num=2, status=429, body_size=500, response_time=0.1,
+                      waf_detected=True, waf_type="Cloudflare"),
+    ])
+    assert v[1][0] is True
+    assert v[1][2] == "rate_limit"
+    assert det.waf_challenge_detected is True
+    assert det.waf_type == "Cloudflare"
+    assert "Cloudflare" in v[1][1]
 
 
 def test_parse_retry_after_seconds():
@@ -149,10 +262,128 @@ def test_parse_retry_after_http_date():
     assert 50 <= seconds <= 65
 
 
+def test_parse_ietf_and_legacy_rate_limit_headers():
+    # Legacy X-RateLimit-Remaining
+    assert parse_rate_limit_remaining({"X-RateLimit-Remaining": "0"}) == 0
+    assert parse_rate_limit_remaining({"X-RateLimit-Remaining": "12"}) == 12
+    # IETF structured RateLimit header
+    assert parse_rate_limit_remaining({"RateLimit": '"default";r=0;t=30'}) == 0
+    assert parse_rate_limit_remaining({"RateLimit": "remaining=0, reset=45"}) == 0
+    assert parse_rate_limit_remaining({"RateLimit": '"default";r=7;t=30'}) == 7
+
+    # Reset parsing: delta seconds, IETF t=, and Unix epoch seconds
+    assert parse_rate_limit_reset({"RateLimit-Reset": "45"}) == 45.0
+    assert parse_rate_limit_reset({"RateLimit": '"default";r=0;t=25'}) == 25.0
+    now = 1_700_000_000.0
+    assert parse_rate_limit_reset({"X-RateLimit-Reset": str(int(now + 90))}, now=now) == 90.0
+    assert parse_rate_limit_reset({"X-RateLimit-Reset": str(int((now + 60) * 1000))}, now=now) == 60.0
+
+
+def test_ietf_ratelimit_exhaustion_triggers_evaluate():
+    det, v = _drive([
+        RequestResult(request_num=1, status=200, body_size=1000, response_time=0.1),
+        RequestResult(
+            request_num=2,
+            status=200,
+            body_size=1000,
+            response_time=0.1,
+            rate_limit_headers={"RateLimit": '"default";r=0;t=40'},
+        ),
+    ])
+    assert v[1][0] is True
+    assert v[1][2] == "rate_limit_header"
+    assert det.retry_after_seconds == 40.0
+
+
+def test_throttling_trend_short_and_long_runs():
+    # Gradual progressive throttling over 100 requests (e.g. +2.5ms per request on a 100ms baseline)
+    # should still trigger when total span increase > 50% and recent responses exceed z-score + floor.
+    det = RateLimitDetector(Config(url="https://x"), quiet=True)
+    for i in range(1, 101):
+        rt = 0.10 if i <= 5 else 0.10 + (i - 5) * 0.0025
+        r = RequestResult(request_num=i, status=200, body_size=1000, response_time=rt)
+        det.results.append(r)
+        det._record_baseline(r)
+    throttling, detail = det._throttling_trend()
+    assert throttling is True
+    assert "progressive throttling" in detail.lower()
+
+
+def test_discover_mode_allowance_and_concurrent_accounting():
+    # Verify:
+    # 1. In --discover mode, when request #5 returns 200 OK with X-RateLimit-Remaining: 0,
+    #    threshold_estimate is 5 (not 4).
+    # 2. In concurrent scan mode, stopping mid-wave keeps requests_sent and status_code_counts
+    #    perfectly aligned with det.results.
+    class FakeDetector(RateLimitDetector):
+        def __init__(self, cfg, scripted):
+            super().__init__(cfg, quiet=True)
+            self._scripted = list(scripted)
+
+        async def send_request(self, session, num):
+            return self._scripted[num - 1]
+
+    scripted_discover = [
+        RequestResult(request_num=i, status=200, body_size=500, response_time=0.05,
+                      rate_limit_headers={"X-RateLimit-Remaining": str(5 - i)})
+        for i in range(1, 6)
+    ]
+    det_disc = FakeDetector(Config(url="https://x", mode="discover", delay_mode="burst"), scripted_discover)
+    asyncio.run(det_disc.run_discover(session=None))
+    assert det_disc.rate_limit_detected is True
+    assert det_disc.signal_type == "rate_limit_header"
+    assert det_disc.threshold_estimate == 5
+    assert det_disc.report_dict()["requests_sent"] == 5
+    assert sum(det_disc.status_code_counts.values()) == len(det_disc.results)
+
+    # Concurrent wave where request #2 in a wave of 4 triggers 429:
+    # requests #3 and #4 must not pollute status_code_counts after stop!
+    scripted_scan = [
+        RequestResult(request_num=1, status=200, body_size=500, response_time=0.05),
+        RequestResult(request_num=2, status=429, body_size=200, response_time=0.05),
+        RequestResult(request_num=3, status=200, body_size=500, response_time=0.05),
+        RequestResult(request_num=4, status=200, body_size=500, response_time=0.05),
+    ]
+    det_scan = FakeDetector(
+        Config(url="https://x", concurrency=4, max_requests=4, delay_mode="burst"),
+        scripted_scan,
+    )
+    asyncio.run(det_scan.run_scan(session=None))
+    assert det_scan.rate_limit_detected is True
+    assert det_scan.report_dict()["requests_sent"] == 2
+    assert len(det_scan.results) == 2
+    assert sum(det_scan.status_code_counts.values()) == 2
+
+
+def test_discover_mode_ip_reputation_has_null_threshold():
+    class FakeDetector(RateLimitDetector):
+        async def send_request(self, session, num):
+            return RequestResult(request_num=num, status=403, body_size=300, response_time=0.05)
+
+    det = FakeDetector(Config(url="https://x", mode="discover", delay_mode="burst"), quiet=True)
+    asyncio.run(det.run_discover(session=None))
+    assert det.signal_type == "ip_reputation"
+    assert det.threshold_estimate is None
+    assert det._threshold_confidence() is None
+
+
 def test_linreg_slope():
     assert linreg_slope([1, 2, 3], [2, 4, 6]) == 2.0        # perfect line
     assert linreg_slope([1, 2, 3], [5, 5, 5]) == 0.0        # flat
     assert linreg_slope([1], [1]) == 0.0                    # degenerate
+
+
+def test_percentile_and_report_percentiles():
+    vals = [10.0, 20.0, 30.0, 40.0, 50.0]
+    assert percentile(vals, 50) == 30.0
+    assert percentile(vals, 0) == 10.0
+    assert percentile(vals, 100) == 50.0
+    assert percentile([], 95) == 0.0
+
+    det, _ = _drive([200, 200, 200, 200])
+    rep = det.report_dict()
+    for key in ("p50", "p90", "p95", "p99"):
+        assert key in rep["response_time"]
 
 
 def test_normalise_url_adds_scheme():
@@ -188,9 +419,136 @@ def test_config_max_duration_defaults_to_none():
     assert cfg2.max_duration == 120.0
 
 
-def test_parse_args_max_duration():
-    from ratelimit_detect import parse_args
+def test_parse_args_max_duration_and_methods():
+    from ratelimit_detect import config_from_args
     args = parse_args(["-u", "https://x", "--max-duration", "90"])
     assert args.max_duration == 90.0
     args_default = parse_args(["-u", "https://x"])
     assert args_default.max_duration is None
+    assert args_default.method == "GET"
+
+    for method in HTTP_METHODS:
+        parsed = parse_args(["-u", "https://x", "-X", method])
+        assert parsed.method == method
+
+    # Auto-POST when -d/--data is supplied without -X
+    cfg_post = config_from_args(parse_args(["-u", "https://x", "-d", '{"a":1}']))
+    assert cfg_post.method == "POST"
+
+    # Invalid header or non-positive numeric flags raise ValueError
+    with raises(ValueError):
+        config_from_args(parse_args(["-u", "https://x", "-H", "MalformedHeader"]))
+    with raises(ValueError):
+        config_from_args(parse_args(["-u", "https://x", "-n", "0"]))
+    with raises(ValueError):
+        config_from_args(parse_args(["-u", "https://x", "-c", "0"]))
+
+
+def test_parse_raw_request_burp_file():
+    from ratelimit_detect import config_from_args
+    raw = (
+        "POST /api/v1/login HTTP/1.1\r\n"
+        "Host: target.example.com\r\n"
+        "Content-Type: application/json\r\n"
+        "Cookie: session=xyz\r\n"
+        "Authorization: Bearer secret\r\n"
+        "\r\n"
+        '{"username":"admin","password":"pw"}'
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".req", delete=False) as f:
+        f.write(raw)
+        path = f.name
+    try:
+        parsed = parse_raw_request(path)
+        assert parsed["method"] == "POST"
+        assert parsed["url"] == "https://target.example.com/api/v1/login"
+        assert parsed["headers"]["Content-Type"] == "application/json"
+        assert parsed["headers"]["Authorization"] == "Bearer secret"
+        assert parsed["cookies"] == "session=xyz"
+        assert parsed["data"] == '{"username":"admin","password":"pw"}'
+
+        cfg = config_from_args(parse_args(["-r", path]))
+        assert cfg.method == "POST"
+        assert cfg.url == "https://target.example.com/api/v1/login"
+        assert cfg.target_type == "api"
+        assert cfg.cookies == "session=xyz"
+        assert cfg.data == '{"username":"admin","password":"pw"}'
+    finally:
+        os.remove(path)
+
+
+def test_send_request_with_mock_session():
+    class FakeResp:
+        def __init__(self, status_code, headers, chunks):
+            self.status_code = status_code
+            self.headers = headers
+            self._chunks = chunks
+            self.closed = False
+
+        async def aiter_content(self):
+            for c in self._chunks:
+                yield c
+
+        async def aclose(self):
+            self.closed = True
+
+    class FakeSession:
+        def __init__(self, resp):
+            self.resp = resp
+            self.calls = []
+
+        async def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return self.resp
+
+    # Simulate a gzipped response where Content-Length is 120 (compressed)
+    # but decompressed streamed payload is 600 bytes, with mixed-case Server header.
+    resp = FakeResp(
+        status_code=200,
+        headers={
+            "Content-Length": "120",
+            "Server": "nginx/1.25",
+            "X-Served-By": "cache-iad",
+            "RateLimit": '"default";r=0;t=35',
+        },
+        chunks=[b"A" * 300, b"B" * 300],
+    )
+    sess = FakeSession(resp)
+    cfg = Config(url="https://api.example.com/v1/items", method="PATCH", data='{"op":"replace"}')
+    det = RateLimitDetector(cfg, quiet=True)
+    res = asyncio.run(det.send_request(sess, 1))
+
+    assert resp.closed is True
+    assert sess.calls[0][0] == "PATCH"
+    assert sess.calls[0][2]["data"] == '{"op":"replace"}'
+    assert res.body_size == 600  # Uses decompressed streamed length, not compressed Content-Length
+    assert "server: nginx/1.25" in res.backends
+    assert "x-served-by: cache-iad" in res.backends
+    assert res.retry_after == 35.0
+
+
+def test_version_matches_pyproject():
+    pyproject = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "pyproject.toml",
+    )
+    with open(pyproject, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    assert f'version = "{VERSION}"' in content
+
+
+class _FunctionTestCase(unittest.TestCase):
+    """Unittest discovery bridge so `python3 -m unittest` runs all `test_*` functions."""
+
+
+def _attach_unittest_methods():
+    for name, obj in list(globals().items()):
+        if name.startswith("test_") and callable(obj):
+            setattr(_FunctionTestCase, name, staticmethod(obj))
+
+
+_attach_unittest_methods()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
