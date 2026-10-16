@@ -527,6 +527,41 @@ def test_send_request_with_mock_session():
     assert res.retry_after == 35.0
 
 
+def test_rate_metrics_and_allowed_rps():
+    from ratelimit_detect import parse_rate_limit_policy
+    assert parse_rate_limit_policy({"X-RateLimit-Limit": "120"}) == (120, None)
+    assert parse_rate_limit_policy({"RateLimit-Policy": "60;w=30"}) == (60, 30.0)
+    assert parse_rate_limit_policy({"RateLimit-Policy": '"default";q=100;w=60'}) == (100, 60.0)
+
+    # 10 clean responses (0.1s each = 1.0s elapsed) followed by 429 with Retry-After: 20s
+    items = [RequestResult(request_num=i, status=200, body_size=500, response_time=0.1) for i in range(1, 11)]
+    items.append(
+        RequestResult(
+            request_num=11,
+            status=429,
+            body_size=200,
+            response_time=0.1,
+            retry_after=20.0,
+            rate_limit_headers={"Retry-After": "20"},
+        )
+    )
+    det = RateLimitDetector(Config(url="https://x"), quiet=True)
+    for r in items:
+        det.results.append(r)
+        det._record_baseline(r)
+        detected, reason, sig = det._evaluate(r)
+        if detected:
+            det._mark_detected(reason, r.request_num, sig)
+            break
+
+    rep = det.report_dict()
+    assert rep["threshold_estimate"] == 10
+    assert rep["observed_rps"] == 10.0  # 10 clean requests over 1.0s
+    assert rep["allowed_rps"] == 0.5    # 10 requests / 20s retry-after window
+    assert rep["allowed_rpm"] == 30.0   # 0.5 req/s * 60s
+    assert rep["rate_calculation"]["window_source"] == "retry_after"
+
+
 def test_version_matches_pyproject():
     pyproject = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

@@ -270,6 +270,47 @@ def parse_rate_limit_reset(headers: dict, now: float | None = None) -> float | N
     return None
 
 
+def parse_rate_limit_policy(headers: dict) -> tuple[int | None, float | None]:
+    """Extract (limit_quota, window_seconds) from X-RateLimit-Limit / RateLimit-Limit /
+    RateLimit-Policy headers when present."""
+    quota: int | None = None
+    window_s: float | None = None
+    for k, v in (headers or {}).items():
+        kl = k.lower()
+        val_str = str(v).strip()
+        if "policy" in kl or ("limit" in kl and "remaining" not in kl and "reset" not in kl):
+            # Support plain numbers ("100") as well as IETF policy ("100;w=60" or '"default";q=100;w=60')
+            first_clause = val_str.split(",")[0].strip()
+            parts = [p.strip() for p in first_clause.split(";") if p.strip()]
+            if parts and "=" not in parts[0]:
+                try:
+                    q_val = int(float(parts[0].strip('"')))
+                    if q_val > 0 and quota is None:
+                        quota = q_val
+                except (TypeError, ValueError):
+                    pass
+            for part in parts:
+                if "=" in part:
+                    pk, pv = part.split("=", 1)
+                    pk_l = pk.strip().lower()
+                    pv_c = pv.strip().strip('"')
+                    if pk_l in ("q", "quota", "limit") and quota is None:
+                        try:
+                            q_val = int(float(pv_c))
+                            if q_val > 0:
+                                quota = q_val
+                        except (TypeError, ValueError):
+                            pass
+                    elif pk_l in ("w", "window") and window_s is None:
+                        try:
+                            w_val = float(pv_c)
+                            if w_val > 0:
+                                window_s = w_val
+                        except (TypeError, ValueError):
+                            pass
+    return quota, window_s
+
+
 def body_deviates(current: int, baseline_mean: float | None, baseline_stdev: float = 0.0,
                    k: float = BASELINE_STDEV_K) -> bool:
     """Flag a body-size shift against a baseline DISTRIBUTION, not a single sample.
@@ -699,6 +740,16 @@ class RateLimitDetector:
         self.detection_reason = reason
         self.detection_request_num = req_num
         self.signal_type = signal_type
+        if self.threshold_estimate is None and signal_type not in ("unreachable", "ip_reputation"):
+            inclusive = signal_type in ("rate_limit_header", "throttling_trend")
+            self.threshold_estimate = sum(
+                1 for rr in self.results
+                if (rr.request_num <= req_num if inclusive else rr.request_num < req_num)
+                and rr.error is None
+                and 200 <= rr.status < 400
+                and not rr.waf_detected
+                and (self.baseline_status is None or rr.status == self.baseline_status)
+            )
 
     def _with_retry_after(self, reason: str) -> str:
         if self.retry_after_seconds is not None and "Retry-After" not in reason:
@@ -1058,12 +1109,93 @@ class RateLimitDetector:
             session = AsyncSession(**base_kwargs)
 
         async with session:
-            if cfg.mode == "discover":
-                await self.run_discover(session)
-            else:
-                await self.run_scan(session)
+            t0 = time.monotonic()
+            try:
+                if cfg.mode == "discover":
+                    await self.run_discover(session)
+                else:
+                    await self.run_scan(session)
+            finally:
+                self.run_elapsed = max(time.monotonic() - t0, 0.0)
 
     # ── reporting ──
+    def rate_metrics(self) -> dict:
+        """Compute per-second (RPS) and per-minute (RPM) rate-limit metrics."""
+        cutoff = self.detection_request_num if self.rate_limit_detected and self.detection_request_num else len(self.results)
+        inclusive = self.signal_type in ("rate_limit_header", "throttling_trend") or not self.rate_limit_detected
+        clean_reqs = sum(
+            1 for r in self.results
+            if (r.request_num <= cutoff if inclusive else r.request_num < cutoff)
+            and r.error is None
+            and 200 <= r.status < 400
+            and not r.waf_detected
+            and (self.baseline_status is None or r.status == self.baseline_status)
+        )
+        allowance = self.threshold_estimate if self.threshold_estimate is not None else (
+            clean_reqs if self.rate_limit_detected and self.signal_type not in ("unreachable", "ip_reputation") else None
+        )
+
+        # Elapsed wall-clock time across clean requests up to the limit trigger (or end of run)
+        relevant = [
+            r for r in self.results
+            if (r.request_num <= cutoff if inclusive else r.request_num < cutoff)
+        ] or [r for r in self.results if r.request_num <= cutoff]
+        sent_times = [r.sent_at for r in relevant if r.sent_at > 0]
+        end_times = [r.sent_at + r.response_time for r in relevant if r.sent_at > 0]
+        if sent_times and end_times and max(end_times) > min(sent_times):
+            elapsed = max(end_times) - min(sent_times)
+        elif getattr(self, "run_elapsed", 0.0) > 0:
+            elapsed = self.run_elapsed
+        else:
+            total_rt = sum(r.response_time for r in relevant if r.response_time > 0)
+            elapsed = total_rt / max(self.config.concurrency, 1)
+
+        active_count = allowance if allowance is not None else clean_reqs
+        observed_rps = round(active_count / elapsed, 2) if elapsed > 0 and active_count > 0 else None
+        observed_rpm = round((active_count / elapsed) * 60.0, 1) if elapsed > 0 and active_count > 0 else None
+
+        header_limit, header_window = parse_rate_limit_policy(self.rate_limit_headers_found)
+        effective_quota = allowance if allowance is not None else header_limit
+
+        window_s: float | None = None
+        window_source: str | None = None
+        if header_window and header_window > 0:
+            window_s = header_window
+            window_source = "header_policy"
+        elif self.retry_after_seconds and self.retry_after_seconds > 0:
+            window_s = self.retry_after_seconds
+            window_source = "retry_after"
+        elif self.config.mode == "discover" and self.config.window > 0 and effective_quota is not None:
+            window_s = self.config.window
+            window_source = "discover_window"
+        elif elapsed > 0 and effective_quota is not None:
+            window_s = round(elapsed, 4)
+            window_source = "elapsed"
+
+        allowed_rps = (
+            round(effective_quota / window_s, 2)
+            if effective_quota is not None and window_s and window_s > 0
+            else None
+        )
+        allowed_rpm = (
+            round((effective_quota / window_s) * 60.0, 1)
+            if effective_quota is not None and window_s and window_s > 0
+            else None
+        )
+
+        return {
+            "clean_requests": clean_reqs,
+            "elapsed_seconds": round(elapsed, 3) if elapsed > 0 else 0.0,
+            "observed_rps": observed_rps,
+            "observed_rpm": observed_rpm,
+            "allowed_requests": effective_quota,
+            "window_seconds": round(window_s, 2) if window_s is not None else None,
+            "window_source": window_source,
+            "allowed_rps": allowed_rps,
+            "allowed_rpm": allowed_rpm,
+            "header_limit": header_limit,
+        }
+
     def report_dict(self) -> dict:
         times = [r.response_time for r in self.results if r.error is None]
         stats = {}
@@ -1080,6 +1212,7 @@ class RateLimitDetector:
                 "p95": round(percentile(sorted_times, 95), 4),
                 "p99": round(percentile(sorted_times, 99), 4),
             }
+        rate_info = self.rate_metrics()
         return {
             "tool": "rl-d",
             "version": VERSION,
@@ -1099,6 +1232,10 @@ class RateLimitDetector:
             "stopped_early": self.stopped_early,
             "threshold_estimate": self.threshold_estimate,
             "threshold_confidence": self._threshold_confidence(),
+            "allowed_rps": rate_info["allowed_rps"],
+            "allowed_rpm": rate_info["allowed_rpm"],
+            "observed_rps": rate_info["observed_rps"],
+            "rate_calculation": rate_info,
             "retry_after_seconds": self.retry_after_seconds,
             "waf_challenge_detected": self.waf_challenge_detected,
             "waf_type": self.waf_type or None,
@@ -1123,6 +1260,7 @@ class RateLimitDetector:
     def print_report(self):
         if self.quiet:
             return
+        rate_info = self.rate_metrics()
         eprint(f"\n{'═' * 64}")
         eprint(f"  {C.BOLD}{C.CYAN}DETECTION REPORT{C.RESET}")
         eprint(f"{'═' * 64}\n")
@@ -1138,12 +1276,45 @@ class RateLimitDetector:
             eprint(f"  {C.BOLD}Confidence:{C.RESET}   {self._detection_confidence()}")
             if self.threshold_estimate is not None:
                 eprint(f"  {C.BOLD}Allowance:{C.RESET}    ~{C.MAGENTA}{self.threshold_estimate}{C.RESET} "
-                       f"successful requests before the first limit signal "
-                       f"(window {self.config.window:.0f}s)  "
+                       f"successful requests before the first limit signal  "
                        f"{C.DIM}confidence: {self._threshold_confidence()}{C.RESET}")
+            if rate_info["allowed_rps"] is not None or rate_info["observed_rps"] is not None:
+                parts = []
+                if rate_info["observed_rps"] is not None and rate_info["elapsed_seconds"] > 0:
+                    parts.append(
+                        f"~{C.CYAN}{rate_info['observed_rps']:.2f} req/s{C.RESET} burst "
+                        f"({rate_info['clean_requests']} ok in {rate_info['elapsed_seconds']:.2f}s)"
+                    )
+                if (
+                    rate_info["allowed_rps"] is not None
+                    and rate_info["window_source"] in ("header_policy", "retry_after", "discover_window")
+                ):
+                    src_label = {
+                        "header_policy": "policy window",
+                        "retry_after": "reset window",
+                        "discover_window": "discover window",
+                    }[rate_info["window_source"]]
+                    parts.append(
+                        f"~{C.MAGENTA}{rate_info['allowed_rps']:.2f} req/s{C.RESET} sustained "
+                        f"({rate_info['allowed_rpm']:.1f} req/min over {rate_info['window_seconds']:.0f}s {src_label})"
+                    )
+                if parts:
+                    eprint(f"  {C.BOLD}Allowed Rate:{C.RESET} {'  ·  '.join(parts)}")
         else:
             eprint(f"  {C.BOLD}Rate Limit:{C.RESET}   {C.GREEN}NO{C.RESET}  "
                    f"({len(self.results)} requests sent, no limit within cap)")
+            if rate_info["observed_rps"] is not None and rate_info["elapsed_seconds"] > 0:
+                eprint(
+                    f"  {C.BOLD}Allowed Rate:{C.RESET} >= {C.GREEN}{rate_info['observed_rps']:.2f} req/s{C.RESET} "
+                    f"({rate_info['observed_rpm']:.1f} req/min — {rate_info['clean_requests']} clean requests "
+                    f"in {rate_info['elapsed_seconds']:.2f}s without triggering a limit)"
+                )
+            if rate_info["header_limit"] is not None and rate_info["allowed_rps"] is not None:
+                eprint(
+                    f"  {C.BOLD}Header Quota:{C.RESET} {C.MAGENTA}{rate_info['header_limit']} req{C.RESET}"
+                    + (f" / {rate_info['window_seconds']:.0f}s (~{rate_info['allowed_rps']:.2f} req/s)"
+                       if rate_info["window_seconds"] else "")
+                )
 
         eprint(f"  {C.DIM}Scope: {MEASUREMENT_SCOPE}{C.RESET}")
 
