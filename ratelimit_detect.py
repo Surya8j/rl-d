@@ -422,12 +422,10 @@ def select_impersonation(profiles: list[str] = BROWSER_IMPERSONATIONS) -> tuple[
     notes: list[str] = []
     if Curl is None:
         return None, notes
-    from curl_cffi.requests.utils import normalize_browser_type
     for imp in profiles:
         c = Curl()
         try:
-            norm = normalize_browser_type(imp)
-            ret = c.impersonate(norm, default_headers=True)
+            ret = c.impersonate(imp, default_headers=True)
             if ret == 0:
                 return imp, notes
             notes.append(f"impersonation '{imp}' unsupported (code {ret}); trying next")
