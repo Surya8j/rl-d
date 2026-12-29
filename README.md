@@ -1,4 +1,4 @@
-# rl-d — Rate Limit Detector
+# rl-d: Rate Limit Detector
 
 ```text
 ██████╗     ██╗                   ██████╗
@@ -10,34 +10,24 @@
   rate-limit · WAF · silent-block detector
 ```
 
-**rl-d** is an async Python CLI that finds out how a web target defends itself.
-Point it at an endpoint and it fires a controlled stream of requests to surface
-hard rate limits, WAF/Cloudflare challenges, silent blocks, and progressive
-throttling — then, in `--discover` mode, measures the actual allowance (how many
-requests get through before the limit trips). Built for authorised assessments:
-it characterises protections for a report, it does not try to evade them.
+`rl-d` is an async Python CLI for testing how a web app or API handles repeated traffic. Give it a URL or a raw HTTP request file from Burp/Caido, and it sends a controlled stream of requests to check for hard rate limits, WAF/Cloudflare challenges, silent blocks, and progressive throttling. Pass `--discover` if you also want to measure how many requests go through before the limit kicks in, along with allowed `req/s` and `req/min` rates.
 
-> ⚠️ **Authorised testing only.** rl-d sends live traffic to its target. Only run
-> it against systems you own or have explicit written permission to assess.
+> **Authorised testing only.** `rl-d` sends live requests to the target. Only run it against systems you own or have written permission to test.
 
-## What it does
+## Features
 
-- Detects hard rate limits (HTTP 429); HTTP 503 is treated as ambiguous (outage-or-limit) until it recurs (unless accompanied by a WAF signature)
-- Detects Cloudflare and generic WAF challenges via **both** body signatures and header signatures (`cf-mitigated`, `x-sucuri-block`, `AkamaiGHost`, etc.), preserving WAF vendor attribution across 403/503/429 responses
-- Detects **silent blocks** via decompressed response-body size deviation from a baseline distribution (mean ± stdev, not a flat %), corroborated by a status or latency shift before flagging
-- Detects **progressive throttling** via response-time regression normalised against the baseline (z-score + total span increase), not a fixed absolute-seconds floor
-- Detects IP-reputation issues (blocks/challenges on the first 3 requests with no clean response) vs. fast rate limits (`[200, 403]` or `[200, 200, 403]`)
-- **Measures the allowance** — `--discover` reports how many requests succeed before the first limit, with a confidence rating
-- Parses legacy (`X-RateLimit-*`, `Retry-After`) and IETF (`RateLimit`, `RateLimit-Policy`) headers — including delta-seconds, HTTP-date, and Unix epoch reset timestamps — and honours advertised backoff by stopping cleanly
-- Supports loading raw HTTP requests exported from **Burp Suite / Caido / ZAP** via `-r / --request`
-- Reports `min` / `avg` / `p50` / `p90` / `p95` / `p99` / `max` latency metrics in both terminal and JSON outputs
-- Flags multiple backends (distributed-limit false-negative risk); every finding carries a `signal_type` and `detection_confidence`
-- Optional `--max-duration` wall-clock cap so a long/aggressive scan doesn't get your own source IP blocked
-- Browser impersonation via `curl_cffi` (Chrome / Safari TLS + JA3 fingerprints)
+- **Hard & ambiguous status detection**: catches HTTP `429` immediately, and only flags `503` if it repeats (unless a WAF signature is already present on the `503`).
+- **WAF & CAPTCHA detection**: checks response headers (`cf-mitigated`, `x-sucuri-block`, `AkamaiGHost`, etc.), block page copy, and CAPTCHA widgets injected mid-run without false-positiving on login pages that load reCAPTCHA from the start.
+- **Silent block detection**: compares decompressed body sizes against a baseline distribution (guarded with median/MAD so early outliers don't skew the stats) and looks for corroboration via status changes, latency shifts, repeated uniform stubs, or soft rate-limit messages inside HTTP `200` JSON/GraphQL responses.
+- **Progressive throttling**: tracks response-time slope, span increase, and z-score against the warm baseline instead of a hardcoded latency floor, and reports `min` / `avg` / `p50` / `p90` / `p95` / `p99` / `max` latencies.
+- **Login & brute-force endpoint support**: handles non-`200` baselines (`201`, `204`, `400`, `422`) out of the box, plus `--expected-status 401` when testing credential endpoints where `401` is the normal unthrottled response.
+- **Raw HTTP request import (`-r / --request`)**: load method, URL, headers, cookies, and body straight from a request saved out of Burp Suite, Caido, or ZAP.
+- **Allowance & rate calculation**: reports request allowance plus observed burst `req/s` and sustained `req/s` / `req/min` from `X-RateLimit-*`, IETF `RateLimit` / `RateLimit-Policy`, and `Retry-After` headers.
+- **TLS/JA3 browser impersonation**: uses `curl_cffi` (Chrome/Safari profiles with upfront probing and automatic fallback).
 
 ## Install
 
-**One command** (installs the `rl-d` command via pipx, with a venv fallback):
+Using the installer script (uses `pipx` if available, otherwise sets up a local venv and symlinks `~/.local/bin/rl-d`):
 
 ```bash
 git clone https://github.com/Surya8j/rl-d.git
@@ -45,78 +35,89 @@ cd rl-d
 ./install.sh
 ```
 
-Open a new terminal afterwards if `rl-d` isn't found immediately — the installer
-adds `~/.local/bin` to your PATH.
+If `rl-d` isn't found right away, open a new shell so `~/.local/bin` is picked up in your `PATH`.
 
-**Alternatives:**
-
-```bash
-pipx install git+https://github.com/Surya8j/rl-d.git   # isolated, no clone needed
-pip install .                                          # into the current environment
-```
-
-Prefer not to install? Run it directly (after `pip install -r requirements.txt`):
+Other ways to install or run:
 
 ```bash
-python3 ratelimit_detect.py …
+pipx install git+https://github.com/Surya8j/rl-d.git
+pip install .
+
+# Or run directly without installing:
+pip install -r requirements.txt
+python3 ratelimit_detect.py --help
 ```
 
-Run `rl-d` for the interactive wizard, or `rl-d --help` for the full flag
-reference. (From a bare clone without installing: `python3 ratelimit_detect.py`.)
+## Quick Examples
 
-## Key options
+```bash
+# Interactive setup wizard
+rl-d
 
-| Flag | Purpose |
-|------|---------|
-| `-u, --url` | Target URL (omit for interactive wizard) |
-| `-r, --request PATH` | Load method, URL, headers, cookies, and body from a raw HTTP request file (Burp / Caido) |
+# Basic sequential scan against an API endpoint
+rl-d -u https://api.example.com/v1/items -t api -y
+
+# Load a saved Burp/Caido request and run a 20-concurrency burst scan
+rl-d -r login.req -c 20 -y
+
+# Measure actual request allowance over a 60s window at 10 req/s
+rl-d -u https://api.example.com/v1/items -t api --discover --window 60 --rps 10 -y
+
+# Test login rate limiting where invalid credentials normally return 401
+rl-d -u https://api.example.com/login -t api -X POST \
+  -d '{"email":"test@example.com","password":"wrong"}' \
+  --expected-status 401 --discover -y
+
+# Route through Burp and write a JSON report to stdout
+rl-d -u https://app.example.com/search --proxy http://127.0.0.1:8080 --insecure -q --json - -y
+```
+
+## Options
+
+| Flag | Description |
+|------|-------------|
+| `-u, --url` | Target URL (omit to launch the interactive wizard) |
+| `-r, --request PATH` | Load URL, method, headers, cookies, and body from a raw HTTP request file |
+| `-t, --type` | `webpage` (default) or `api` |
+| `-X, --method` | `GET`, `POST`, `HEAD`, `PUT`, `PATCH`, `DELETE`, or `OPTIONS` |
+| `-H, --header K:V` | Custom header, repeatable |
+| `-b, --cookie` | Cookie string |
+| `-d, --data` | Request body (auto-selects `POST` when `-X` is omitted; auto-sets JSON `Content-Type` on `-t api`) |
 | `-c, --concurrency N` | Parallel requests per wave (`1` = sequential) |
-| `-n, --max-requests N` | Request cap (default 300) |
-| `--discover` | Measure the allowance instead of only detecting |
-| `--window S` | Discover-mode measurement window (seconds) |
-| `--max-duration S` | Hard wall-clock cap for the whole run (self-protection) |
-| `-X, -H, -b, -d` | HTTP method (`GET`/`POST`/`HEAD`/`PUT`/`PATCH`/`DELETE`/`OPTIONS`), header (repeatable), cookie, body (auto-selects `POST` if `-X` omitted) |
-| `--delay` | `burst` / `steady` / `slow` pacing |
-| `--proxy` | Upstream proxy (e.g. Burp) |
-| `--json PATH` | Write full machine-readable report (`-` for stdout) |
-| `-q, --quiet` | Suppress live output (pair with `--json`) |
+| `-n, --max-requests N` | Max requests to send (default: `300`) |
+| `--delay` | Preset delay between requests/waves: `burst` (`0s`), `steady` (`0.2s`), `slow` (`0.5s`) |
+| `--rps RATE` | Pace requests at `RATE` req/s (overrides `--delay`) |
+| `--discover` | Measure how many requests succeed before the first limit |
+| `--window S` | Window length in seconds for `--discover` (default: `60`) |
+| `--max-duration S` | Wall-clock time cap for the whole run to avoid getting your source IP banned |
+| `--expected-status CODE` | Expected unthrottled HTTP status (e.g. `401` on login probes) |
+| `--no-redirects` | Don't follow `3xx` redirects |
+| `--proxy URL` | Upstream HTTP/HTTPS proxy (e.g. `http://127.0.0.1:8080`) |
+| `--insecure` | Skip TLS certificate verification |
+| `--json PATH` | Save full JSON report to `PATH` (use `-` for stdout) |
+| `-q, --quiet` | Hide live progress and summary output (useful with `--json`) |
+| `-y, --yes` | Skip the authorisation prompt (required in non-interactive shells) |
 
-Non-interactive runs need `-y/--yes` to skip the authorisation prompt.
+## Exit Codes
 
-## Exit codes
-
-Distinct per `signal_type` so CI can branch on what was found, instead of every
-finding collapsing into a single `exit(1)`:
+Each finding type uses a separate exit code so scripts and CI jobs can tell them apart:
 
 | Code | Meaning |
 |------|---------|
-| `0` | Clean — no limit/block found |
-| `1` | Rate limit (429, confirmed 503, header exhaustion, throttling trend, or connection drops) |
-| `2` | CLI usage error / invalid URL (also argparse's own exit code) |
-| `3` | WAF/challenge triggered |
-| `4` | Silent block (corroborated body-size shift) |
-| `5` | IP-reputation issue (blocked from the first few requests) |
+| `0` | No rate limit or block detected |
+| `1` | Rate limit detected (`429`, repeated `503`, `Remaining: 0`, throttling trend, or mid-run connection drops) |
+| `2` | CLI usage or validation error |
+| `3` | WAF or CAPTCHA challenge triggered |
+| `4` | Silent block (corroborated body shift or HTTP `200` rate-limit error body) |
+| `5` | Blocked from the first 3 requests (IP reputation, geo-block, or missing auth) |
 | `6` | Target unreachable |
-| `7` | Block status shifted mid-run |
+| `7` | Status shifted to a block code (`401`/`403`/`406`/`418`/`444`) or redirected to a login/block page |
 
-## Detection signals
+## Notes & Scope
 
-| Signal | How detected |
-|--------|-------------|
-| Hard rate limit | HTTP 429 (503 requires 2+ occurrences — see below) |
-| Ambiguous 503 | HTTP 503 alone (without WAF signature) is reported but not asserted as a limit until it recurs |
-| Block / shift | 401/403/406/418/444 after any clean response (`200 <= status < 400`, non-WAF) |
-| WAF / Cloudflare | Body signature match, or header signature (`cf-mitigated`, `x-sucuri-block`, `AkamaiGHost`, etc.) on 200/403/503 |
-| Silent block | Decompressed body-size shift beyond baseline mean ± 3·stdev, corroborated by a status or latency shift |
-| Throttling | Response-time regression slope + span increase + z-score deviation, relative to the measured baseline |
-| IP reputation | 3+ blocks/challenges from the start of the run with no prior clean response |
-| Exhaustion | `X-RateLimit-Remaining: 0`, IETF `RateLimit: ...;r=0`, or `Retry-After` |
-
-Every report also carries a `detection_confidence` (`high`/`medium`/`low`, from
-baseline noise + sample count + corroborating-signal count + backend count) and a
-`measurement_scope` caveat: the allowance/verdict is measured for one
-(source IP + supplied credentials + this route) tuple — the underlying limit may
-be keyed on a different dimension.
+- Measurements only reflect a single `(source IP + headers/credentials + route)` combination. If the backend keys its rate limit by user ID, API key, or route group, your results will reflect that bucket.
+- If multiple backend servers show up for the same header (`X-Served-By`, `Via`, `X-Backend`, etc.), `rl-d` lowers the confidence rating and warns you since counters may not be shared across nodes.
+- `rl-d` is strictly for testing and reporting. It does not do IP rotation or rate-limit bypass.
 
 ## Development
 
@@ -125,13 +126,6 @@ pip install -e ".[dev]"
 python3 -m pytest -q
 ```
 
-## Scope
-
-rl-d is an **assessment** tool: it measures a target's protections. It deliberately
-does **not** include evasion features (IP rotation, distributed sourcing, or
-limit-bypass) — the goal is to characterise rate limiting for a report, not to
-circumvent it.
-
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rl-d"
-version = "2.1.0"
+version = "2.2.0"
 description = "Async CLI to detect and measure rate limiting, WAF challenges, and silent blocks on web apps you are authorised to test."
 readme = "README.md"
 requires-python = ">=3.10"
